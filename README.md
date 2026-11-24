@@ -49,9 +49,9 @@ see the commands it would run without running them.
 
 ## Using a device
 
-`invirtio list` shows the host's WiFi, Ethernet and display devices, their
-current drivers, and whether the guest can drive them. To move a WiFi or
-Ethernet device into a guest:
+`invirtio list` shows the host's WiFi, Ethernet, display and USB xHCI
+devices, their current drivers, and whether the guest can drive them. To
+move a WiFi or Ethernet device into a guest:
 
 ```
 sudo invirtio enable 06:00.0
@@ -110,6 +110,57 @@ wlan-06-00-0 (wlan, 0000:06:00.0)
 The host's `vfio-pci` holds each device for its guest, the guest runs the
 device's own driver, and the host uses the interface that the VDUSE device
 gives it.
+
+## USB keyboards and mice
+
+An input guest drives a whole xHCI controller and exports each USB input
+device behind it, such as a keyboard or a mouse, as a virtio-input device of
+its own. The host's unmodified `virtio_input` drives it, so evdev, libinput
+and the compositor see an ordinary input device, while the USB core, `usbhid`
+and the HID parsers run in the guest. Other USB devices on the controller,
+such as disks, sound cards and webcams, stop working on the host until the
+controller is disabled. Like the other guests, its initramfs holds busybox
+and the driver guest's init.
+
+```
+scripts/invirtio-build-guest.sh -t input
+sudo build/invirtio install -guest linux-uml/build-invirtio -input-guest linux-uml/build-input
+invirtio list
+sudo invirtio enable 01:00.3
+invirtio status input-01-00-3
+```
+
+The guest creates `input-01-00-3.<n>` for each input device as it appears,
+the service attaches it, and VDUSE removes it when the device is unplugged
+or the guest exits. `enable` waits until an input device with the vendor and
+product ID of each one that the host drove on the controller is back on the
+host, for up to two minutes, after which the service still runs if the guest
+exported any input device, and refuses a controller that has every keyboard
+of the host unless it is given `-force`. Keep another way into the host,
+such as a second keyboard or SSH, since a guest that fails keeps the
+controller's keyboards until the device is disabled or the host reboots. The
+host's own USB drivers have the controller at boot, so its keyboard can type
+a disk's passphrase.
+
+vfio-pci keeps the controller in D0 while its guest runs, instead of putting
+it in D3hot while it is idle. The MS-A2's 1022:15b7 controller, which has
+its USB-A ports, resets the whole host when a guest starts it after vfio-pci
+has reset it, so vfio-pci does not reset that controller. The guest's xHCI
+driver resets the controller's state when it starts.
+
+The host treats an exported keyboard like any other, so a compromised guest
+can type into the host's session, including SysRq, console switches and the
+power, sleep and lid keys that logind acts on, as a malicious USB keyboard
+could without InvirtIO. What the guest contains is the
+USB and HID code that parses what the devices send. A compromised guest of
+the 1022:15b7 may also be able to reset the host by putting the controller in
+D3hot and back through vfio-pci, and a suspend of the host while the guest
+runs does the same transition. It can also slow the host's vDPA management,
+by answering the probe of each device it creates as slowly as VDUSE allows,
+about 5 seconds, while every VDUSE device's attach and removal waits.
+
+`invirtio-test test-input` tests the backend without a controller, with the
+`input-test` guest.
 
 ## GPUs
 

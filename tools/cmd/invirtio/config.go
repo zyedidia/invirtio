@@ -41,7 +41,25 @@ var (
 	gpuGuestPath   = filepath.Join(libDir, "linux-gpu")
 	gpuInitrdPath  = filepath.Join(libDir, "initramfs-gpu.cpio")
 	gpuModinfoPath = filepath.Join(libDir, "modules-gpu.builtin.modinfo")
+
+	// The guest of a USB controller is a guest of its own, with the USB and
+	// HID drivers.
+	inputGuestPath   = filepath.Join(libDir, "linux-input")
+	inputInitrdPath  = filepath.Join(libDir, "initramfs-input.cpio")
+	inputModinfoPath = filepath.Join(libDir, "modules-input.builtin.modinfo")
 )
+
+// noResetDevices are the PCI devices, as vendor:product, that reset the whole
+// host when a guest starts them after vfio-pci has reset them. The host's own
+// driver works after the same reset, and the guest works without it. The
+// MS-A2's 1022:15b7 is the xHCI controller of its USB-A ports.
+var noResetDevices = map[string]bool{
+	"1022:15b7": true,
+}
+
+// maxInputs is the number of input devices that the guest of a USB
+// controller exports, as the launcher allows.
+const maxInputs = 16
 
 // A GPU's guest shows the host's display manager on the GPU's connectors, so
 // the files that switch the display manager over are under /run. The display
@@ -56,8 +74,11 @@ const (
 // guestFiles returns the guest kernel, initramfs and list of built-in modules
 // of a device's type.
 func guestFiles(typ string) (kernel, initrd, modinfo string) {
-	if typ == "gpu" {
+	switch typ {
+	case "gpu":
 		return gpuGuestPath, gpuInitrdPath, gpuModinfoPath
+	case "input":
+		return inputGuestPath, inputInitrdPath, inputModinfoPath
 	}
 	return guestPath, initrdPath, modinfoPath
 }

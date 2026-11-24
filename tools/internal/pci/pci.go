@@ -49,14 +49,17 @@ func Type(addr string) (string, error) {
 	if typ := ClassType(class); typ != "" {
 		return typ, nil
 	}
-	return "", fmt.Errorf("%s has PCI class %s, which is not a WiFi, Ethernet or display controller", addr, class)
+	return "", fmt.Errorf("%s has PCI class %s, which is not a WiFi, Ethernet, display or USB xHCI controller", addr, class)
 }
 
 // ClassType returns the backend for a PCI class as sysfs gives it, or "".
 // Network controllers of the "other" subclass are WiFi cards, Ethernet
-// controllers are NICs, and display controllers are GPUs.
+// controllers are NICs, display controllers are GPUs, and xHCI USB
+// controllers have input devices behind them.
 func ClassType(class string) string {
 	switch {
+	case strings.HasPrefix(class, "0x0c0330"):
+		return "input"
 	case strings.HasPrefix(class, "0x0280"):
 		return "wlan"
 	case strings.HasPrefix(class, "0x0200"):
@@ -65,6 +68,16 @@ func ClassType(class string) string {
 		return "gpu"
 	}
 	return ""
+}
+
+// IDs returns a device's vendor and device IDs as vvvv:dddd, or "".
+func IDs(addr string) string {
+	vendor, err1 := sysfs.Read(Path(addr, "vendor"))
+	device, err2 := sysfs.Read(Path(addr, "device"))
+	if err1 != nil || err2 != nil {
+		return ""
+	}
+	return strings.TrimPrefix(vendor, "0x") + ":" + strings.TrimPrefix(device, "0x")
 }
 
 // Driver returns the host driver that a device is bound to, or "".

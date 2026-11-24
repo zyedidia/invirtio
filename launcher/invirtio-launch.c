@@ -27,6 +27,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -69,6 +70,19 @@ struct device {
 	 * resets to none.
 	 */
 	const char *wc_bars;
+	/*
+	 * Keep the device in D0 while vfio-pci has it, as for a display
+	 * controller, with d0.
+	 */
+	bool keep_d0;
+	/*
+	 * Disable the device's reset while the launcher runs, with noreset,
+	 * so that vfio-pci does not reset it when the guest opens or closes
+	 * it.
+	 */
+	bool no_reset;
+	/* The reset methods before noreset disabled them, or "" if it did not. */
+	char saved_reset[64];
 	int group_id;
 	int group_fd;
 	int rom_fd;
@@ -101,6 +115,27 @@ static struct device devices[MAX_DEVICES];
 static int nr_devices;
 static struct export exports[MAX_EXPORTS];
 static int nr_exports;
+
+/*
+ * The prefix under which the guest may create ephemeral virtio-input
+ * devices, named <prefix>.<n> for n below INPUT_MAX_DEVICES, or NULL. The
+ * guest creates them as input devices appear, so their requests draw on a
+ * bucket of tokens that refills over time instead of on the run's budget.
+ */
+#define INPUT_MAX_DEVICES 16
+#define INPUT_TOKENS 64
+#define INPUT_TOKENS_PER_SEC 4
+static const char *input_prefix;
+/*
+ * The state of each input device name: the guest may open a device that this
+ * launcher created once, and destroy it only before that. VDUSE removes an
+ * opened device when the guest closes it, after which another launcher with
+ * the same prefix could create the name again.
+ */
+enum { INPUT_NONE, INPUT_CREATED, INPUT_OPENED };
+static unsigned char input_state[INPUT_MAX_DEVICES];
+static double input_tokens = INPUT_TOKENS;
+static struct timespec input_tokens_time;
 /* The VDUSE control device, which the guest never holds. */
 static int vduse_control = -1;
 static dev_t vduse_control_rdev;
@@ -136,15 +171,20 @@ static void usage(void)
 "guest inherits the launcher's stdin and stdout.\n"
 "\n"
 "  -u <user>     run the guest as this user, given as a name or uid[:gid]\n"
-"  -d <address>[,rom=<file>][,wc_bars=<mask>]\n"
+"  -d <address>[,rom=<file>][,wc_bars=<mask>][,d0][,noreset]\n"
 "                pass through this PCI device, such as 0000:06:00.0. With\n"
 "                rom, the guest sees the image in <file> as the device's\n"
 "                expansion ROM. With wc_bars, vfio-pci maps the\n"
 "                prefetchable BARs in <mask>, such as 0x1 for BAR0,\n"
-"                write-combined. The options are separated by commas.\n"
+"                write-combined. With d0, which a display controller\n"
+"                always has, vfio-pci keeps the device in D0 instead of\n"
+"                putting it in D3hot while it is idle. With noreset, which\n"
+"                implies d0, the device is not reset while the launcher\n"
+"                runs, which the MS-A2's USB controller 1022:15b7 needs.\n"
+"                The options are separated by commas.\n"
 "                Can be repeated\n"
 "  -b            bind the devices to vfio-pci if they are not bound to it,\n"
-"                and bind a display controller again to keep it in D0\n"
+"                and bind a device kept in D0 again\n"
 "  -e <type>,<name>,log=<file>\n"
 "                let the guest export the VDUSE device <name> of type blk,\n"
 "                net, wlan or gpu, with its in-flight log in <file>. The\n"
@@ -152,6 +192,12 @@ static void usage(void)
 "                the log as log_fd=<n>. <file> must be on a tmpfs, whose\n"
 "                size bounds what the guest can write to it. A name must\n"
 "                be exported by one launcher only. Can be repeated\n"
+"  -e input,<prefix>\n"
+"                let the guest create and remove ephemeral virtio-input\n"
+"                devices named <prefix>.<n>, for n below 16, as its input\n"
+"                devices come and go. The guest gets vduse_input.prefix.\n"
+"                VDUSE removes each device when the guest closes it or\n"
+"                exits. At most one input prefix can be given\n"
 "  -i <file>     the initramfs, passed as initrd=fd:<n>\n"
 "  -l <MiB>      the guest's RLIMIT_MEMLOCK, which bounds the DMA memory that\n"
 "                each of its processes pins (default 256)\n"
@@ -397,15 +443,28 @@ static bool is_display(const char *addr)
 	       !strncmp(class, "0x03", 4);
 }
 
+/* Whether a device is in D0, or its power state cannot be read. */
+static bool in_d0(const char *addr, char *state, size_t len)
+{
+	char path[PATH_MAX];
+
+	snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/power_state",
+		 addr);
+	return read_file(path, state, len) != 0 || !strcmp(state, "D0");
+}
+
 #define D3_PARAM "/sys/module/vfio_pci/parameters/disable_idle_d3"
 
 /*
  * An APU's GPU loses the state that its firmware set up at boot when it
- * enters D3, which vfio-pci puts an idle device in. vfio-pci latches
- * disable_idle_d3 for each device that it binds, so the parameter is set
- * while a display controller is bound. It is locked with flock while it is
- * set, so that two binders do not restore each other's value. Return the
- * locked fd and the value to restore.
+ * enters D3, which vfio-pci puts an idle device in. A USB controller is kept
+ * in D0 too, with -d <address>,d0, and the MS-A2's 1022:15b7 is also not
+ * reset, with noreset, since it resets the whole host when a guest starts it
+ * after vfio-pci has reset it. vfio-pci latches disable_idle_d3 for each
+ * device that it binds, so the parameter is set while such a device is
+ * bound. It is locked with flock while it is set, so that two binders do
+ * not restore each other's value. Return the locked fd and the value to
+ * restore.
  */
 static int keep_d0(char *old, size_t len)
 {
@@ -429,14 +488,13 @@ static void restore_d3(int fd, const char *old)
 
 /*
  * Bind the device to vfio-pci. driver_override is set first, so that the
- * device cannot go back to its own driver once it is unbound. For a display
- * controller, disable_idle_d3 is set before the device is changed, and stop
+ * device cannot go back to its own driver once it is unbound. For a device
+ * kept in D0, disable_idle_d3 is set before the device is changed, and stop
  * signals wait until it is restored.
  */
-static void bind_to_vfio(const char *addr, const char *driver)
+static void bind_to_vfio(const char *addr, const char *driver, bool d0)
 {
 	char path[PATH_MAX], now[64], old[8] = "";
-	bool display = is_display(addr);
 	sigset_t stop, saved;
 	int err, d3_fd = -1;
 
@@ -445,14 +503,14 @@ static void bind_to_vfio(const char *addr, const char *driver)
 	sigaddset(&stop, SIGTERM);
 	sigaddset(&stop, SIGHUP);
 	sigprocmask(SIG_BLOCK, &stop, &saved);
-	if (display)
+	if (d0)
 		d3_fd = keep_d0(old, sizeof(old));
 
 	snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/driver_override",
 		 addr);
 	err = write_file(path, "vfio-pci");
 	if (err) {
-		if (display)
+		if (d0)
 			restore_d3(d3_fd, old);
 		die("cannot set the driver override of %s: %s", addr,
 		    strerror(-err));
@@ -463,7 +521,7 @@ static void bind_to_vfio(const char *addr, const char *driver)
 			 "/sys/bus/pci/devices/%s/driver/unbind", addr);
 		err = write_file(path, addr);
 		if (err) {
-			if (display)
+			if (d0)
 				restore_d3(d3_fd, old);
 			die("cannot unbind %s from %s: %s", addr, driver,
 			    strerror(-err));
@@ -471,7 +529,7 @@ static void bind_to_vfio(const char *addr, const char *driver)
 	}
 
 	write_file("/sys/bus/pci/drivers_probe", addr);
-	if (display)
+	if (d0)
 		restore_d3(d3_fd, old);
 	sigprocmask(SIG_SETMASK, &saved, NULL);
 	device_driver(addr, now, sizeof(now));
@@ -482,18 +540,140 @@ static void bind_to_vfio(const char *addr, const char *driver)
 }
 
 /*
- * Check the device's driver and find its IOMMU group. With -b, a display
- * controller that is already on vfio-pci is bound again, since it may have
- * latched the default disable_idle_d3. The rebind holds the device's VFIO
- * group, which one process can open at a time, so that no other process
- * opens it meanwhile. It fails if another process holds the group, which it
- * does while it has the device open, and the unbind would wait for that. A device that has already
- * left D0 may have lost its firmware state, which the rebind cannot bring
- * back.
+ * Give back the resets that setup_device() disabled, when the launcher exits,
+ * by returning from main or through die(), after the guest has closed the
+ * devices. A guest that still runs could reopen a device, which vfio-pci
+ * resets, so a die() while it runs leaves the resets disabled until invirtio
+ * disable restores them. Children of the launcher do not restore them.
+ */
+static bool resets_disabled;
+
+/*
+ * Open a device's VFIO group, which fails with EBUSY while a process has the
+ * group or one of its devices open, waiting up to 5 seconds for a file that
+ * is released late, such as one that a socket held. Return the fd, or -1
+ * with errno set. A device with no group gives ENOENT. A device file holds
+ * its group file only with the VFIO container, not with iommufd's emulation
+ * of it, which this check assumes the host does not have.
+ */
+static int open_free_group(const char *addr)
+{
+	char path[PATH_MAX], link[PATH_MAX];
+	ssize_t n;
+	char *base;
+	int fd, i;
+
+	snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/iommu_group",
+		 addr);
+	n = readlink(path, link, sizeof(link) - 1);
+	if (n < 0)
+		return -1;
+	link[n] = '\0';
+	base = strrchr(link, '/');
+	snprintf(path, sizeof(path), "/dev/vfio/%s", base ? base + 1 : link);
+	for (i = 0; i < 50; i++) {
+		fd = open(path, O_RDWR | O_CLOEXEC);
+		if (fd >= 0 || errno != EBUSY)
+			return fd;
+		usleep(100000);
+	}
+	return -1;
+}
+
+static void restore_resets(void)
+{
+	char path[PATH_MAX];
+	int i, fd;
+
+	if (getpid() != launcher_pid || !resets_disabled)
+		return;
+	if (guest_running) {
+		warn("leaving the resets of the devices disabled, since the guest still runs");
+		return;
+	}
+	/* The launcher's own files of the groups would keep them busy. */
+	for (i = 0; i < nr_devices; i++) {
+		int j;
+
+		if (devices[i].group_fd < 0)
+			continue;
+		for (j = 0; j < i; j++) {
+			if (devices[j].group_fd == devices[i].group_fd)
+				break;
+		}
+		if (j == i)
+			close(devices[i].group_fd);
+	}
+	for (i = 0; i < nr_devices; i++)
+		devices[i].group_fd = -1;
+	for (i = 0; i < nr_devices; i++) {
+		if (!devices[i].saved_reset[0])
+			continue;
+		/*
+		 * vfio-pci resets a device when its last file is closed, so the
+		 * reset comes back only once no file is open, and the group stays
+		 * open meanwhile so that no process opens the device.
+		 */
+		fd = open_free_group(devices[i].addr);
+		if (fd < 0 && errno == EBUSY) {
+			warn("leaving the reset of %s disabled, since its VFIO group is still in use",
+			     devices[i].addr);
+			continue;
+		}
+		snprintf(path, sizeof(path),
+			 "/sys/bus/pci/devices/%s/reset_method", devices[i].addr);
+		if (write_file(path, devices[i].saved_reset))
+			warn("cannot restore the reset of %s to %s",
+			     devices[i].addr, devices[i].saved_reset);
+		if (fd >= 0)
+			close(fd);
+	}
+}
+
+/*
+ * A device that is not reset can still be reset through its bus, which
+ * VFIO allows a guest to do only when vfio-pci has every device that the
+ * reset reaches. A device on the same bus that vfio-pci does not have keeps
+ * the guest from it, as long as that device stays off vfio-pci. A slot reset,
+ * which reaches only a hotplug slot, is not checked.
+ */
+static bool bus_has_other_driver(const char *addr)
+{
+	char prefix[16], path[PATH_MAX], driver[64];
+	struct dirent *d;
+	bool found = false;
+	DIR *dir;
+
+	/* The domain and bus, "0000:01:", of an address like 0000:01:00.4. */
+	snprintf(prefix, sizeof(prefix), "%.8s", addr);
+	dir = opendir("/sys/bus/pci/devices");
+	if (!dir)
+		return false;
+	while (!found && (d = readdir(dir))) {
+		if (strncmp(d->d_name, prefix, strlen(prefix)) ||
+		    !strcmp(d->d_name, addr))
+			continue;
+		snprintf(path, sizeof(path), "%s", d->d_name);
+		device_driver(path, driver, sizeof(driver));
+		found = strcmp(driver, "vfio-pci") != 0;
+	}
+	closedir(dir);
+	return found;
+}
+
+/*
+ * Check the device's driver and find its IOMMU group. With -b, a device kept
+ * in D0 that is already on vfio-pci is bound again, since it may have latched
+ * the default disable_idle_d3. The rebind holds the device's VFIO group, which
+ * one process can open at a time, so that no other process opens it
+ * meanwhile. It fails if another process holds the group, which it does while
+ * it has the device open, and the unbind would wait for that. A device that
+ * has already left D0 may have lost its firmware state, which the rebind
+ * cannot bring back.
  */
 static void setup_device(struct device *dev)
 {
-	char path[PATH_MAX], link[PATH_MAX], driver[64];
+	char path[PATH_MAX], link[PATH_MAX], driver[64], state[16];
 	bool rebind = false;
 	ssize_t n;
 	char *base, *end;
@@ -501,14 +681,60 @@ static void setup_device(struct device *dev)
 	if (!valid_address(dev->addr))
 		die("'%s' is not a PCI address like 0000:06:00.0", dev->addr);
 
+	/*
+	 * The MS-A2's USB controller 1022:15b7 resets the host when a guest
+	 * starts it after vfio-pci has reset it, while the host's own driver
+	 * works after the same reset, and the guest works without it. An
+	 * empty reset_method disables every reset of the device. The setting
+	 * holds until the launcher exits, or if it dies, until invirtio
+	 * disable restores it.
+	 */
+	if (dev->no_reset) {
+		char methods[64] = "";
+		int err;
+
+		if (!bus_has_other_driver(dev->addr))
+			die("%s is not reset with noreset, but vfio-pci has every device on its bus, so the guest could still reset it through the bus",
+			    dev->addr);
+		if (!resets_disabled) {
+			resets_disabled = true;
+			atexit(restore_resets);
+		}
+
+		/* sysfs ignores an empty write, and takes a lone newline. */
+		snprintf(path, sizeof(path),
+			 "/sys/bus/pci/devices/%s/reset_method", dev->addr);
+		if (read_file(path, methods, sizeof(methods)) < 0)
+			die("cannot read the reset methods of %s", dev->addr);
+		/* Methods that are already disabled stay so. */
+		if (methods[0])
+			snprintf(dev->saved_reset, sizeof(dev->saved_reset), "%s",
+				 methods);
+		err = write_file(path, "\n");
+		if (err)
+			die("cannot disable the reset of %s: %s", dev->addr,
+			    strerror(-err));
+		if (read_file(path, methods, sizeof(methods)) < 0 || methods[0])
+			die("the reset of %s is still enabled (%s)", dev->addr,
+			    methods);
+	}
+
 	device_driver(dev->addr, driver, sizeof(driver));
 	if (strcmp(driver, "vfio-pci")) {
 		if (!bind_devices)
 			die("%s is bound to '%s', not vfio-pci. Use -b to bind it",
 			    dev->addr, driver);
-		bind_to_vfio(dev->addr, driver);
+		bind_to_vfio(dev->addr, driver, dev->keep_d0);
 	} else {
-		rebind = bind_devices && is_display(dev->addr);
+		rebind = bind_devices && dev->keep_d0;
+		/*
+		 * Waking a USB controller that vfio-pci let go to D3 and
+		 * resetting it is what resets the MS-A2.
+		 */
+		if (dev->keep_d0 && !is_display(dev->addr) &&
+		    !in_d0(dev->addr, state, sizeof(state)))
+			die("%s is in %s under vfio-pci, and resetting it now could reset the host. Give it back to its own driver, or reboot, and run again",
+			    dev->addr, state);
 	}
 
 	snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/iommu_group",
@@ -524,22 +750,17 @@ static void setup_device(struct device *dev)
 		die("cannot parse the IOMMU group of %s", dev->addr);
 
 	if (rebind) {
-		char state[16] = "";
-		int fd;
-
 		snprintf(path, sizeof(path), "/dev/vfio/%d", dev->group_id);
-		fd = open(path, O_RDWR | O_CLOEXEC);
-		if (fd < 0)
+		dev->group_fd = open(path, O_RDWR | O_CLOEXEC);
+		if (dev->group_fd < 0)
 			die("cannot bind %s again to keep it in D0, cannot open %s: %s",
 			    dev->addr, path, strerror(errno));
-		snprintf(path, sizeof(path),
-			 "/sys/bus/pci/devices/%s/power_state", dev->addr);
-		if (read_file(path, state, sizeof(state)) == 0 &&
-		    strcmp(state, "D0"))
+		if (!in_d0(dev->addr, state, sizeof(state)))
 			warn("%s is in %s, so it may have lost the state that its firmware set up at boot",
 			     dev->addr, state);
-		bind_to_vfio(dev->addr, driver);
-		close(fd);
+		bind_to_vfio(dev->addr, driver, true);
+		close(dev->group_fd);
+		dev->group_fd = -1;
 	}
 
 	/* A bind resets the setting, so it is written after the bind. */
@@ -596,13 +817,28 @@ static void parse_user(const char *s)
 		die("the guest must not run in the root group");
 }
 
-/* Parse -e <type>,<name>,log=<file>. */
+static bool splits_args(const char *s);
+
+/* Parse -e <type>,<name>,log=<file> or -e input,<prefix>. */
 static void parse_export(char *arg)
 {
 	struct export *e = &exports[nr_exports];
 	char *name, *log;
 	size_t i, n = sizeof(export_types) / sizeof(export_types[0]);
 	int j;
+
+	if (!strncmp(arg, "input,", 6)) {
+		name = arg + 6;
+		if (input_prefix)
+			die("only one input prefix can be given");
+		/* <prefix>.<n> must be a valid name, as below. */
+		if (!name[0] || strlen(name) + 4 > VDUSE_NAME_MAX ||
+		    strchr(name, '/') || strchr(name, ',') ||
+		    splits_args(name))
+			die("'%s' is not a valid input prefix", name);
+		input_prefix = name;
+		return;
+	}
 
 	if (nr_exports == MAX_EXPORTS)
 		die("at most %d devices can be exported", MAX_EXPORTS);
@@ -639,6 +875,7 @@ static void parse_export(char *arg)
 
 #define DEVICE_PARAM "vduse_guest.device"
 #define BROKER_PARAM "vduse_uml.broker_fd"
+#define INPUT_PARAM "vduse_input.prefix"
 
 /*
  * Return whether arg sets the kernel parameter name. The kernel takes '-'
@@ -711,11 +948,14 @@ static void check_device_args(int argc, char **argv)
 	int i;
 
 	for (i = 1; i < argc && strcmp(argv[i], "--"); i++) {
-		if (nr_exports && splits_args(argv[i]))
+		if ((nr_exports || input_prefix) && splits_args(argv[i]))
 			die("'%s' has a space, a quote or a control character, which could give the kernel another argument",
 			    argv[i]);
 		if (is_param(argv[i], BROKER_PARAM))
 			die("'%s' gives the broker's fd, which the launcher passes",
+			    argv[i]);
+		if (is_param(argv[i], INPUT_PARAM))
+			die("'%s' gives the input prefix, which the launcher passes from -e input,<prefix>",
 			    argv[i]);
 		if (!is_param(argv[i], DEVICE_PARAM))
 			continue;
@@ -939,7 +1179,7 @@ static void open_guest_fds(struct guest_fds *fds)
 	broker_requests = 0;
 	fds->broker = -1;
 	fds->broker_guest = -1;
-	if (nr_exports) {
+	if (nr_exports || input_prefix) {
 		int pair[2];
 
 		if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0,
@@ -968,6 +1208,8 @@ static void close_guest_fds(struct guest_fds *fds)
 		if (j == i)
 			close(devices[i].group_fd);
 	}
+	for (i = 0; i < nr_devices; i++)
+		devices[i].group_fd = -1;
 	if (fds->initrd >= 0)
 		close(fds->initrd);
 	close(fds->cpuinfo);
@@ -999,7 +1241,7 @@ static char **guest_argv(int argc, char **argv, struct guest_fds *fds)
 	bool init_args = false;
 	int i, n = 0;
 
-	if (argc + nr_devices + 11 > MAX_ARGS)
+	if (argc + nr_devices + 12 > MAX_ARGS)
 		die("too many arguments");
 
 	args[n++] = argv[0];
@@ -1025,6 +1267,8 @@ static char **guest_argv(int argc, char **argv, struct guest_fds *fds)
 	}
 	if (fds->broker_guest >= 0)
 		args[n++] = format(BROKER_PARAM "=%d", fds->broker_guest);
+	if (input_prefix)
+		args[n++] = format(INPUT_PARAM "=%s", input_prefix);
 	for (i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "--"))
 			init_args = true;
@@ -1613,15 +1857,31 @@ struct broker_request {
 	uint32_t config_size;
 	uint32_t api_version;
 	char name[VDUSE_NAME_MAX];
+	/*
+	 * A request in the older layout ends at the name, which serve_broker()
+	 * takes as flags of zero.
+	 */
+	uint32_t flags;
+	uint32_t reserved;
 };
+
+#define BROKER_OLD_REQUEST_SIZE offsetof(struct broker_request, flags)
 
 /*
  * VDUSE API version 2 adds shared memory regions, which a device sets up on
- * its own fd. From version 1 on, a device declares its numbers of queue
- * groups and address spaces, which older headers keep as the first two
- * reserved words of the configuration.
+ * its own fd, configuration writes and flags. From version 1 on, a device
+ * declares its numbers of queue groups and address spaces, which older
+ * headers keep as the first two reserved words of the configuration, and
+ * from version 2 on its flags, which they keep as the third.
  */
 #define BROKER_API_VERSION_2 2
+
+#ifndef VIRTIO_ID_INPUT
+#define VIRTIO_ID_INPUT 18
+#endif
+#ifndef VDUSE_DEV_F_EPHEMERAL
+#define VDUSE_DEV_F_EPHEMERAL (1 << 0)
+#endif
 
 /* VDUSE takes at most a page of configuration space. */
 #define BROKER_MAX_CONFIG 4096
@@ -1662,29 +1922,33 @@ static struct export *find_export(const char *name)
  * The launcher fills in the device's configuration itself, so that the guest
  * sets no field beyond those of its request.
  */
-static int vduse_create(const struct export *e,
+static int vduse_create(const char *name, uint32_t device_id, uint32_t flags,
 			const struct broker_request *req, const uint8_t *config)
 {
 	struct vduse_dev_config *cfg;
+	uint32_t *ext;
 	int err = 0;
 
 	cfg = calloc(1, sizeof(*cfg) + req->config_size);
 	if (!cfg)
 		return -ENOMEM;
-	strcpy(cfg->name, e->name);
-	cfg->device_id = e->device_id;
+	strcpy(cfg->name, name);
+	cfg->device_id = device_id;
 	cfg->features = req->features;
 	cfg->vq_num = req->vq_num;
 	cfg->vq_align = req->vq_align;
+	/*
+	 * The numbers of queue groups and address spaces and the flags are
+	 * the three words after vq_align, which older headers call reserved.
+	 */
+	ext = (uint32_t *)((char *)cfg + offsetof(struct vduse_dev_config,
+						  vq_align) +
+			   sizeof(cfg->vq_align));
 	if (req->api_version) {
-#ifdef VDUSE_API_VERSION_1
-		cfg->ngroups = 1;
-		cfg->nas = 1;
-#else
-		cfg->reserved[0] = 1;
-		cfg->reserved[1] = 1;
-#endif
+		ext[0] = 1;
+		ext[1] = 1;
 	}
+	ext[2] = flags;
 	cfg->config_size = req->config_size;
 	memcpy(cfg->config, config, req->config_size);
 
@@ -1738,6 +2002,105 @@ static int vduse_open(const char *name, int *fd)
 }
 
 /*
+ * Return n if name is <prefix>.<n> for the input prefix, with n a number
+ * below INPUT_MAX_DEVICES written without leading zeros, and -1 otherwise.
+ */
+static int input_index(const char *name)
+{
+	size_t len = input_prefix ? strlen(input_prefix) : 0;
+	const char *num = name + len + 1;
+	unsigned long n;
+	char *end;
+
+	if (!input_prefix || strncmp(name, input_prefix, len) ||
+	    name[len] != '.' || *num < '0' || *num > '9' ||
+	    (num[0] == '0' && num[1]))
+		return -1;
+	n = strtoul(num, &end, 10);
+	return !*end && n < INPUT_MAX_DEVICES ? (int)n : -1;
+}
+
+static bool is_input_name(const char *name)
+{
+	return input_index(name) >= 0;
+}
+
+/*
+ * Take a token for an input device's creation, from a bucket that refills
+ * at INPUT_TOKENS_PER_SEC up to INPUT_TOKENS. Every creation and removal
+ * adds and removes sysfs entries and sends uevents on the host. Opening and
+ * destroying cost nothing, so that a device that was created can always be
+ * opened or cleaned up.
+ */
+static bool take_input_token(void)
+{
+	struct timespec now;
+	double elapsed;
+
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	if (input_tokens_time.tv_sec || input_tokens_time.tv_nsec) {
+		elapsed = (now.tv_sec - input_tokens_time.tv_sec) +
+			  (now.tv_nsec - input_tokens_time.tv_nsec) / 1e9;
+		input_tokens += elapsed * INPUT_TOKENS_PER_SEC;
+		if (input_tokens > INPUT_TOKENS)
+			input_tokens = INPUT_TOKENS;
+	}
+	input_tokens_time = now;
+	if (input_tokens < 1)
+		return false;
+	input_tokens--;
+	return true;
+}
+
+/*
+ * The guest may create, destroy and open the input devices under its
+ * prefix, which are always ephemeral virtio-input devices with an event
+ * and a status queue.
+ */
+static int handle_input_request(const struct broker_request *req,
+				const uint8_t *config, size_t len, int *fd)
+{
+	int n = input_index(req->name), err;
+
+	switch (req->op) {
+	case BROKER_CREATE:
+		if (req->device_id != VIRTIO_ID_INPUT)
+			return -EPERM;
+		if (req->api_version != BROKER_API_VERSION_2 ||
+		    req->flags != VDUSE_DEV_F_EPHEMERAL ||
+		    len != sizeof(*req) + req->config_size ||
+		    req->vq_num != 2 ||
+		    req->vq_align != (uint32_t)sysconf(_SC_PAGESIZE))
+			return -EINVAL;
+		err = vduse_create(req->name, VIRTIO_ID_INPUT,
+				   VDUSE_DEV_F_EPHEMERAL, req, config);
+		if (!err)
+			input_state[n] = INPUT_CREATED;
+		return err;
+	case BROKER_DESTROY:
+		if (len != sizeof(*req))
+			return -EINVAL;
+		if (input_state[n] != INPUT_CREATED)
+			return -EPERM;
+		err = vduse_destroy(req->name);
+		/* A device that VDUSE already removed is gone too. */
+		if (!err || err == -EINVAL)
+			input_state[n] = INPUT_NONE;
+		return err;
+	case BROKER_OPEN:
+		if (len != sizeof(*req))
+			return -EINVAL;
+		if (input_state[n] != INPUT_CREATED)
+			return -EPERM;
+		err = vduse_open(req->name, fd);
+		if (!err)
+			input_state[n] = INPUT_OPENED;
+		return err;
+	}
+	return -EINVAL;
+}
+
+/*
  * Carry out a request of len bytes. The guest may only create, destroy and
  * open the devices that it exports, with their types.
  */
@@ -1749,12 +2112,14 @@ static int handle_request(const struct broker_request *req,
 	if (len < sizeof(*req) || !memchr(req->name, '\0', sizeof(req->name)))
 		return -EINVAL;
 	e = find_export(req->name);
+	if (!e && is_input_name(req->name))
+		return handle_input_request(req, config, len, fd);
 	if (!e)
 		return -EPERM;
 
 	switch (req->op) {
 	case BROKER_CREATE:
-		if (req->device_id != e->device_id)
+		if (req->device_id != e->device_id || req->flags)
 			return -EPERM;
 		/* Only a GPU device has shared memory regions. */
 		if ((req->api_version &&
@@ -1771,7 +2136,7 @@ static int handle_request(const struct broker_request *req,
 		 */
 		if (req->vq_align != (uint32_t)sysconf(_SC_PAGESIZE))
 			return -EINVAL;
-		return vduse_create(e, req, config);
+		return vduse_create(e->name, e->device_id, 0, req, config);
 	case BROKER_DESTROY:
 		if (len != sizeof(*req))
 			return -EINVAL;
@@ -1818,15 +2183,47 @@ static bool serve_broker(int sock)
 		return errno == EAGAIN || errno == EINTR;
 	if (n == 0)
 		return false;
-	if (++broker_requests > (unsigned int)nr_exports * BROKER_MAX_REQUESTS) {
-		warn("the guest sent too many VDUSE requests, the launcher stops answering them");
-		return false;
+
+	/*
+	 * A request in the older layout, without flags, has its configuration
+	 * space right after the name. It moves to where the current layout
+	 * has it, and the flags are zero.
+	 */
+	if ((size_t)n >= BROKER_OLD_REQUEST_SIZE && (size_t)n <= sizeof(m) &&
+	    m.req.config_size <= (size_t)n &&
+	    (size_t)n - m.req.config_size == BROKER_OLD_REQUEST_SIZE &&
+	    (size_t)n + sizeof(m.req) - BROKER_OLD_REQUEST_SIZE <= sizeof(m)) {
+		memmove((uint8_t *)&m + sizeof(m.req),
+			(uint8_t *)&m + BROKER_OLD_REQUEST_SIZE, m.req.config_size);
+		m.req.flags = 0;
+		m.req.reserved = 0;
+		n += sizeof(m.req) - BROKER_OLD_REQUEST_SIZE;
 	}
 
-	if ((size_t)n > sizeof(m))
-		err = -EINVAL;
-	else
-		err = handle_request(&m.req, m.config, n, &fd);
+	if ((size_t)n >= sizeof(m.req) &&
+	    memchr(m.req.name, '\0', sizeof(m.req.name)) &&
+	    !find_export(m.req.name) && is_input_name(m.req.name)) {
+		/* A creation that comes too soon fails, and others work. */
+		if (m.req.op == BROKER_CREATE && !take_input_token())
+			err = -EAGAIN;
+		else if ((size_t)n > sizeof(m))
+			err = -EINVAL;
+		else
+			err = handle_request(&m.req, m.config, n, &fd);
+	} else if (!nr_exports) {
+		/* A launcher with only input devices has nothing else to give. */
+		err = -EPERM;
+	} else {
+		if (++broker_requests >
+		    (unsigned int)nr_exports * BROKER_MAX_REQUESTS) {
+			warn("the guest sent too many VDUSE requests, the launcher stops answering them");
+			return false;
+		}
+		if ((size_t)n > sizeof(m))
+			err = -EINVAL;
+		else
+			err = handle_request(&m.req, m.config, n, &fd);
+	}
 
 	iov = (struct iovec){ .iov_base = &err, .iov_len = sizeof(err) };
 	if (fd >= 0) {
@@ -1881,6 +2278,24 @@ static void destroy_exports(void)
 			warn("cannot resize the in-flight log %s: %s",
 			     exports[i].log_path, strerror(errno));
 		close(exports[i].log_fd);
+	}
+
+	/*
+	 * VDUSE removes an input device once the guest has closed it, and one
+	 * that the guest created and never opened when this launcher closes its
+	 * control device, which it holds until it exits. This removes the
+	 * latter now.
+	 */
+	for (i = 0; input_prefix && i < INPUT_MAX_DEVICES; i++) {
+		if (input_state[i] != INPUT_CREATED) {
+			input_state[i] = INPUT_NONE;
+			continue;
+		}
+		input_state[i] = INPUT_NONE;
+		snprintf(path, sizeof(path), "%s.%d", input_prefix, i);
+		if (!vduse_destroy(path))
+			warn("destroyed the input device %s, which the guest left behind",
+			     path);
 	}
 }
 
@@ -2232,7 +2647,7 @@ int main(int argc, char **argv)
 {
 	struct timespec pause = { .tv_sec = 1 };
 	struct sigaction old;
-	sigset_t set, stop;
+	sigset_t set, stop, pending;
 	int opt, ret, i;
 	char *end;
 
@@ -2253,11 +2668,19 @@ int main(int argc, char **argv)
 				die("at most %d devices are supported",
 				    MAX_DEVICES);
 			devices[nr_devices].addr = strsep(&optarg, ",");
+			devices[nr_devices].group_fd = -1;
+			/* A display controller is always kept in D0. */
+			devices[nr_devices].keep_d0 = is_display(devices[nr_devices].addr);
 			while ((end = strsep(&optarg, ","))) {
 				if (!strncmp(end, "rom=", 4) && end[4])
 					devices[nr_devices].rom_path = end + 4;
 				else if (!strncmp(end, "wc_bars=", 8) && end[8])
 					devices[nr_devices].wc_bars = end + 8;
+				else if (!strcmp(end, "d0"))
+					devices[nr_devices].keep_d0 = true;
+				else if (!strcmp(end, "noreset"))
+					devices[nr_devices].no_reset =
+						devices[nr_devices].keep_d0 = true;
 				else
 					die("cannot parse -d option '%s'", end);
 			}
@@ -2314,10 +2737,39 @@ int main(int argc, char **argv)
 			die("the in-flight log %s is not on a tmpfs",
 			    exports[i].log_path);
 	}
-	if (nr_exports)
+	if (nr_exports || input_prefix)
 		open_vduse_control();
+
+	/*
+	 * A stop signal that the caller ignores stays ignored, such as SIGHUP
+	 * under nohup or SIGINT in a background job. The others are blocked
+	 * before the devices are set up, so that one that comes meanwhile
+	 * goes through exit and its handlers, which give the devices their
+	 * resets back.
+	 */
+	sigemptyset(&stop);
+	for (i = 0; i < (int)(sizeof(stop_signals) / sizeof(stop_signals[0]));
+	     i++) {
+		if (sigaction(stop_signals[i], NULL, &old) < 0 ||
+		    old.sa_handler != SIG_IGN)
+			sigaddset(&stop, stop_signals[i]);
+	}
+	set = stop;
+	sigaddset(&set, SIGCHLD);
+	sigaddset(&set, SIGWINCH);
+	sigprocmask(SIG_BLOCK, &set, NULL);
 	for (i = 0; i < nr_devices; i++)
 		setup_device(&devices[i]);
+	/*
+	 * The check for each device ran before the later ones were bound, and
+	 * two noreset devices on one bus would leave the guest every device on
+	 * it, and so the bus reset.
+	 */
+	for (i = 0; i < nr_devices; i++) {
+		if (devices[i].no_reset && !bus_has_other_driver(devices[i].addr))
+			die("%s is not reset with noreset, but the guest has every device on its bus, so it could still reset it through the bus",
+			    devices[i].addr);
+	}
 	uml_fd = open_fd(argv[optind], O_RDONLY | O_CLOEXEC);
 
 	if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) < 0)
@@ -2341,22 +2793,10 @@ int main(int argc, char **argv)
 	/* A write to a console or pipe whose reader has gone must not kill us. */
 	signal(SIGPIPE, SIG_IGN);
 
-	/*
-	 * A stop signal that the caller ignores stays ignored, such as SIGHUP
-	 * under nohup or SIGINT in a background job.
-	 */
-	sigemptyset(&stop);
-	for (i = 0; i < (int)(sizeof(stop_signals) / sizeof(stop_signals[0]));
-	     i++) {
-		if (sigaction(stop_signals[i], NULL, &old) < 0 ||
-		    old.sa_handler != SIG_IGN)
-			sigaddset(&stop, stop_signals[i]);
-	}
-	set = stop;
-	sigaddset(&set, SIGCHLD);
-	sigaddset(&set, SIGWINCH);
-	sigprocmask(SIG_BLOCK, &set, NULL);
-
+	if (sigpending(&pending) == 0)
+		for (i = 1; i < NSIG; i++)
+			if (sigismember(&stop, i) && sigismember(&pending, i))
+				die("stopped before the guest started");
 	for (;;) {
 		ret = run_guest(argc - optind, argv + optind);
 		if (stopping || !restart || ret == 0)

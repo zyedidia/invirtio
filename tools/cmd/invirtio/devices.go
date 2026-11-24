@@ -20,6 +20,7 @@ import (
 	"invirtio/internal/command"
 	"invirtio/internal/pci"
 	"invirtio/internal/record"
+	"invirtio/internal/sysfs"
 	"invirtio/internal/vdpa"
 )
 
@@ -33,17 +34,19 @@ func cmdEnable(args []string) error {
 	irqCPUs := fs.String("irq-cpus", "", "the host CPUs that the device's interrupts go to, such as 4")
 	rom := fs.String("rom", "", "for a GPU, the expansion ROM image that its guest sees, such as the VBIOS of an APU")
 	mesa := fs.String("mesa", defaultMesaDir, "for a GPU, the Mesa prefix that graphical sessions take, which scripts/mesa-build.sh builds")
+	force := fs.Bool("force", false, "for a USB controller, enable it even if it has every keyboard of the host, which the check finds by the keys Q, A and Z")
 	dry := fs.Bool("n", false, "show the commands of each stage without running them")
 	yes := fs.Bool("y", false, "run each stage without waiting for Enter")
 	fs.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: invirtio enable [-n] [-y] [-name <name>] [-memory <size>] [-memory-max <size>]\n"+
 			"                       [-options <list>] [-args <args>] [-irq-cpus <cpus>] [-rom <file>]\n"+
-			"                       [-mesa <prefix>] <pci address>\n\n"+
+			"                       [-mesa <prefix>] [-force] <pci address>\n\n"+
 			"Run the device's driver in a guest until the device is disabled or the host\n"+
 			"reboots, and export the device to the host as a virtio device. The host's\n"+
 			"own driver lets go of it. A GPU's guest shows the host's display manager on\n"+
-			"the GPU's connectors. Each stage shows its commands and waits for Enter\n"+
-			"before it runs them.")
+			"the GPU's connectors. A USB controller's guest exports each keyboard, mouse\n"+
+			"or other input device behind it. Each stage shows its commands and waits\n"+
+			"for Enter before it runs them.")
 		fs.PrintDefaults()
 	}
 	fs.Parse(args)
@@ -64,10 +67,7 @@ func cmdEnable(args []string) error {
 	}
 	kernel, _, modinfo := guestFiles(typ)
 	if _, err := os.Stat(kernel); err != nil {
-		if typ == "gpu" {
-			return errors.New("the guest of GPUs is not installed, run invirtio install with -gpu-guest")
-		}
-		return errors.New("InvirtIO is not installed, run invirtio install")
+		return guestMissing(typ)
 	}
 	// systemd does not start a transient unit in place of a template's
 	// instance.
@@ -103,6 +103,12 @@ func cmdEnable(args []string) error {
 		}
 	} else if *rom != "" || mesaSet {
 		return errors.New("-rom and -mesa are only for GPUs")
+	}
+	if typ == "input" && *options != "" {
+		return errors.New("-options is not for USB controllers, whose guest has no backend options")
+	}
+	if typ != "input" && *force {
+		return errors.New("-force is only for USB controllers")
 	}
 	if err := pci.CheckGroup(addr); err != nil {
 		return err
@@ -150,6 +156,25 @@ func cmdEnable(args []string) error {
 	if _, ok := devs[*name]; ok {
 		return fmt.Errorf("a device named %s is already enabled", *name)
 	}
+	if typ == "input" {
+		// A guest that fails takes its controller's keyboards with it
+		// until the device is disabled or the host reboots.
+		if !*force && allKeyboardsBehind(addr, *name) {
+			return fmt.Errorf("every keyboard of the host is behind %s, so a guest that fails leaves the host without one. "+
+				"Plug a keyboard into another controller, or make sure you can log in remotely and use -force", addr)
+		}
+		// The guest has no storage drivers, so a disk behind the
+		// controller would leave its mounts with no device.
+		if uses := pci.InUse(addr); len(uses) > 0 {
+			return fmt.Errorf("%s is in use on the host: %s", addr, strings.Join(uses, ", "))
+		}
+		var count int
+		dev.Inputs, count = hostInputIDs(addr)
+		if count > maxInputs {
+			warn("the host has %d input devices behind %s, and the guest exports at most %d", count, addr, maxInputs)
+		}
+	}
+	dev.NoReset = noResetDevices[pci.IDs(addr)]
 	recordActions := []action{{
 		show: showCmd("install", "-d", "-m", "0711", record.Dir) + " && " +
 			showCmd("install", "-d", "-m", "0755", record.DevicesDir),
@@ -180,8 +205,12 @@ func cmdEnable(args []string) error {
 	if host == "" {
 		host = "no driver"
 	}
-	fmt.Printf("%s is a %s device, which the guest drives with %s. On the host it has %s.\n\n",
-		addr, typ, drv, host)
+	article := "a"
+	if typ == "input" {
+		article = "an"
+	}
+	fmt.Printf("%s is %s %s device, which the guest drives with %s. On the host it has %s.\n\n",
+		addr, article, typ, drv, host)
 	unit := record.Unit(*name)
 	stages := []stage{{title: "record the device as " + *name, actions: recordActions}}
 	if typ == "gpu" {
@@ -193,6 +222,29 @@ func cmdEnable(args []string) error {
 				"and starts the display manager. If it does not start, everything goes\n" +
 				"back to the host's driver. Its log: journalctl -u invirtio-display-" + *name,
 			actions: []action{displayAction(true, *name)},
+		})
+	} else if typ == "input" {
+		notes := "The transient service " + unit + " moves the controller to\n" +
+			"vfio-pci, starts the guest as the " + guestUser + " user, and attaches each\n" +
+			"input device that the guest creates, " + *name + ".<n>, with vdpa dev add.\n" +
+			"It lasts until the device is disabled or the host reboots. Its log:\n" +
+			"journalctl -u " + unit + "\n\n" +
+			"USB devices on the controller other than input devices, such as disks,\n" +
+			"stop working on the host until the controller is disabled."
+		back, lost := hostInputDevices(addr)
+		if len(back) > 0 {
+			notes += "\n\nThe host drives these input devices on the controller now, which stop\n" +
+				"working for a few seconds and come back through the guest: " +
+				strings.Join(back, ", ") + ".\nThe start waits up to two minutes until a device with each of their IDs is back\non the host."
+		}
+		if len(lost) > 0 {
+			notes += "\n\nThese HID devices have no input device to export, so the host loses\n" +
+				"them until the controller is disabled: " + strings.Join(lost, ", ") + "."
+		}
+		stages = append(stages, stage{
+			title:   "start the guest",
+			notes:   notes,
+			actions: []action{startAction(*name, typ)},
 		})
 	} else {
 		stages = append(stages, stage{
@@ -329,12 +381,17 @@ func guestStages(name string, dev *record.Device) []stage {
 	}
 	onVFIO := func() bool { return pci.Driver(addr) == "vfio-pci" }
 	unbound := func() bool { return present() && pci.Driver(addr) == "" }
+	stopNotes := "On stop, the service removes the device from the host before it stops\n" +
+		"the guest."
+	if dev.Type == "input" {
+		stopNotes = "On stop, the service stops the guest, and VDUSE removes its input\n" +
+			"devices from the host."
+	}
 	return []stage{
 		{
 			title: name + ": stop the guest",
-			notes: "On stop, the service removes the device from the host before it stops\n" +
-				"the guest. A failed service stays until reset-failed. Both steps are\n" +
-				"skipped for a service that systemd does not know.",
+			notes: stopNotes + " A failed service stays until reset-failed. Both steps\n" +
+				"are skipped for a service that systemd does not know.",
 			actions: []action{unitAction(unit, "stop"), unitAction(unit, "reset-failed")},
 		},
 		{
@@ -382,10 +439,12 @@ func guestStages(name string, dev *record.Device) []stage {
 		},
 		{
 			title: name + ": return " + addr + " to its host driver",
-			notes: "The unbind is skipped unless vfio-pci has the device, and the probe\nunless no driver has it. All three are skipped for a device that is gone\nfrom the PCI bus.",
+			notes: "The unbind is skipped unless vfio-pci has the device, and the probe\nunless no driver has it. All of them are skipped for a device that is gone\nfrom the PCI bus. The launcher gives a NoReset device its resets back when\nit exits, and the third step does if the launcher was killed. It comes\nafter the unbind, which waits until no file of the device is open, since\nvfio-pci resets the device when the last one is closed.",
 			actions: []action{
 				sysfsAction(pci.Path(addr, "driver_override"), "", present),
 				sysfsAction(pci.Path(addr, "driver/unbind"), addr, onVFIO),
+				sysfsAction(pci.Path(addr, "reset_method"), "default",
+					func() bool { return dev.NoReset && present() && resetsDisabled(addr) }),
 				sysfsAction("/sys/bus/pci/drivers_probe", addr, unbound),
 			},
 		},
@@ -524,4 +583,163 @@ func removeAction(path string) action {
 			return nil
 		},
 	}
+}
+
+// guestMissing returns the error for a device whose guest is not installed.
+func guestMissing(typ string) error {
+	switch typ {
+	case "gpu":
+		return errors.New("the guest of GPUs is not installed, run invirtio install with -gpu-guest")
+	case "input":
+		return errors.New("the guest of USB controllers is not installed, run invirtio install with -input-guest")
+	}
+	return errors.New("InvirtIO is not installed, run invirtio install")
+}
+
+// allKeyboardsBehind reports whether the host has keyboards, and every one
+// of them is behind the PCI device, or exported by the guest named name. A
+// keyboard is an input device with the keys Q, A and Z.
+func allKeyboardsBehind(addr, name string) bool {
+	found := false
+	inputs, _ := filepath.Glob("/sys/class/input/input*")
+	for _, in := range inputs {
+		if !hasLetterKeys(filepath.Join(in, "capabilities/key")) {
+			continue
+		}
+		dev, err := filepath.EvalSymlinks(filepath.Join(in, "device"))
+		if err != nil {
+			dev, _ = filepath.EvalSymlinks(in)
+		}
+		// An input device that a program makes with uinput or uhid, such
+		// as a key remapper's, may type with a keyboard behind the
+		// controller, so it does not count as another keyboard.
+		if strings.Contains(dev, "/devices/virtual/") &&
+			!strings.Contains(dev, "/vduse/") {
+			continue
+		}
+		found = true
+		if !strings.Contains(dev+"/", "/"+addr+"/") &&
+			!strings.Contains(dev, "/vduse/"+name+".") {
+			return false
+		}
+	}
+	return found
+}
+
+// hasLetterKeys reports whether a capabilities/key bitmap, 64-bit words in
+// hex with the highest first, has KEY_Q, KEY_A and KEY_Z.
+func hasLetterKeys(path string) bool {
+	text, err := sysfs.Read(path)
+	if err != nil {
+		return false
+	}
+	words := strings.Fields(text)
+	if len(words) == 0 {
+		return false
+	}
+	var low uint64
+	if _, err := fmt.Sscanf(words[len(words)-1], "%x", &low); err != nil {
+		return false
+	}
+	// KEY_Q is 16, KEY_A 30 and KEY_Z 44, all in the lowest 64-bit word.
+	for _, k := range []uint{16, 30, 44} {
+		if low&(1<<k) == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// hostInputIDs returns the vendor:product IDs of the input devices that the
+// host's usbhid drives behind a controller, as the exported devices report
+// them, since the guest has usbhid but few other USB drivers. A wireless
+// receiver's input devices report the paired devices' IDs, and sit deeper
+// than its interfaces. Devices that the host drives only through hidraw,
+// such as security keys, have no input device to export. It also returns
+// the number of those input devices.
+func hostInputIDs(addr string) ([]string, int) {
+	inputs, _ := filepath.Glob("/sys/class/input/input*")
+	seen := map[string]bool{}
+	var ids []string
+	n := 0
+	for _, in := range inputs {
+		p, err := filepath.EvalSymlinks(in)
+		if err != nil || !strings.Contains(p, "/"+addr+"/") {
+			continue
+		}
+		if !behindUSBHID(p, addr) {
+			continue
+		}
+		n++
+		vendor, err1 := sysfs.Read(filepath.Join(in, "id", "vendor"))
+		product, err2 := sysfs.Read(filepath.Join(in, "id", "product"))
+		id := vendor + ":" + product
+		if err1 != nil || err2 != nil || seen[id] {
+			continue
+		}
+		seen[id] = true
+		ids = append(ids, id)
+	}
+	return ids, n
+}
+
+// behindUSBHID reports whether a device's path passes through a USB
+// interface that usbhid drives, below a controller.
+func behindUSBHID(path, addr string) bool {
+	for d := filepath.Dir(path); filepath.Base(d) != addr && d != "/"; d = filepath.Dir(d) {
+		if drv, err := os.Readlink(filepath.Join(d, "driver")); err == nil && filepath.Base(drv) == "usbhid" {
+			return true
+		}
+	}
+	return false
+}
+
+// resetsDisabled reports whether a device has no reset methods.
+func resetsDisabled(addr string) bool {
+	m, err := sysfs.Read(pci.Path(addr, "reset_method"))
+	return err == nil && strings.TrimSpace(m) == ""
+}
+
+// hostInputDevices returns the names of the USB devices behind a controller
+// whose interfaces the host's usbhid drives now, those with an input device
+// in back and the others in lost.
+func hostInputDevices(addr string) (back, lost []string) {
+	links, _ := filepath.Glob("/sys/bus/usb/drivers/usbhid/*:*")
+	inputs, _ := filepath.Glob("/sys/class/input/input*")
+	var paths []string
+	for _, in := range inputs {
+		if p, err := filepath.EvalSymlinks(in); err == nil {
+			paths = append(paths, p)
+		}
+	}
+	hasInput := map[string]bool{}
+	var devs []string
+	for _, l := range links {
+		p, err := filepath.EvalSymlinks(l)
+		if err != nil || !strings.Contains(p, "/"+addr+"/") {
+			continue
+		}
+		dev := filepath.Dir(p)
+		if _, ok := hasInput[dev]; !ok {
+			devs = append(devs, dev)
+			hasInput[dev] = false
+		}
+		for _, in := range paths {
+			if strings.HasPrefix(in, p+"/") {
+				hasInput[dev] = true
+			}
+		}
+	}
+	for _, dev := range devs {
+		name, _ := sysfs.Read(filepath.Join(dev, "product"))
+		if name == "" {
+			name = filepath.Base(dev)
+		}
+		if hasInput[dev] {
+			back = append(back, printable(name))
+		} else {
+			lost = append(lost, printable(name))
+		}
+	}
+	return back, lost
 }

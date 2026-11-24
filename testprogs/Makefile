@@ -25,3 +25,8 @@ $(OUT)/kms-dumb: kms-dumb.c
 	mkdir -p $(OUT)
 	$(CC) $(CFLAGS) $$(pkg-config --cflags libdrm) -o $@ $< \
 		$$(pkg-config --libs libdrm)
+
+# The init of the input-test guest, which mkinitramfs.sh -i installs as /init.
+$(OUT)/input-guest-test: input-guest-test.c
+	mkdir -p $(OUT)
+	$(CC) $(CFLAGS) -static -o $@ $<

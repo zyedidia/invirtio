@@ -1,12 +1,14 @@
 // Command invirtio installs InvirtIO and manages the driver guests that
-// export a host's WiFi, Ethernet and GPU devices as virtio devices.
+// export a host's WiFi, Ethernet and GPU devices, and the input devices
+// behind its USB controllers, as virtio devices.
 //
 // Usage:
 //
 //	invirtio install [-n] [-y] -guest <build dir> [-initramfs <file>] [-launcher <file>] [-gpu-guest <build dir>]
+//	                 [-input-guest <build dir>]
 //	invirtio uninstall [-n] [-y]
 //	invirtio enable [-n] [-y] [-name <name>] [-memory <size>] [-memory-max <size>] [-options <list>]
-//	                [-args <args>] [-irq-cpus <cpus>] [-rom <file>] [-mesa <prefix>] <pci address>
+//	                [-args <args>] [-irq-cpus <cpus>] [-rom <file>] [-mesa <prefix>] [-force] <pci address>
 //	invirtio disable [-n] [-y] <name | pci address>
 //	invirtio list
 //	invirtio status [-v | -vv] [<name>]
@@ -36,7 +38,7 @@ Commands:
   enable     run a device's driver in a guest and export it to the host,
              until it is disabled or the host reboots
   disable    stop a device's guest and return the device to its host driver
-  list       list the host's WiFi, Ethernet and display devices and their drivers
+  list       list the host's WiFi, Ethernet, display and USB devices and their drivers
   status     show the state of the devices
   console    attach to a device's guest console, Ctrl-] detaches
   run        run a device's guest, as the service does

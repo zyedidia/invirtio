@@ -90,6 +90,12 @@ far. The service runs `invirtio run <name>`, which:
 6. on stop, removes the device first, while the guest can answer the
    host's reset, then stops the guest.
 
+The guest of a USB controller creates one device for each of its input
+devices, `<name>.<n>`, as they come and go, and the service attaches each.
+It has no in-flight log, and on stop it stops the guest first, since VDUSE
+removes the input devices itself when the guest exits. `status` shows each
+input device with the host input device that it became.
+
 When a guest exits by itself, a wlan device is removed, and a net device
 stays on the bus, where a guest that `systemctl start invirtio@<name>`
 starts again reconnects to it. systemd does not restart the service by

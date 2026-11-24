@@ -30,7 +30,8 @@ const (
 // Device is one host device that a guest drives and exports.
 type Device struct {
 	Address string `json:"address"`
-	// Type is the backend that exports the device: wlan, net or gpu.
+	// Type is the backend that exports the device: wlan, net, gpu or
+	// input.
 	Type string `json:"type"`
 	// Memory is the guest's memory, as UML's mem= takes it.
 	Memory string `json:"memory,omitempty"`
@@ -50,12 +51,20 @@ type Device struct {
 	// Mesa is the Mesa prefix that graphical sessions take while a GPU's
 	// guest shows the display manager.
 	Mesa string `json:"mesa,omitempty"`
+	// NoReset keeps vfio-pci from resetting the device while its guest
+	// runs.
+	NoReset bool `json:"no_reset,omitempty"`
+	// Inputs are the vendor:product IDs of the input devices that the host
+	// drove on a USB controller when it was enabled. Its service is ready
+	// once the guest exports each of them to the host.
+	Inputs []string `json:"inputs,omitempty"`
 }
 
 var defaultMemory = map[string]string{
-	"wlan": "256M",
-	"net":  "256M",
-	"gpu":  "2G",
+	"wlan":  "256M",
+	"net":   "256M",
+	"gpu":   "2G",
+	"input": "128M",
 }
 
 // GuestMemory returns the guest's mem=.

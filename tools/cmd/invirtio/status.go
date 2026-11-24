@@ -110,31 +110,10 @@ func showDevice(name string, dev *record.Device, level int) {
 		row("guest driver", "none")
 	}
 
-	state := "not created"
-	if vdpa.Exists(name) {
-		state = "created"
-		if vdpa.Attached(name) && active != "active" && active != "activating" {
-			// A net device stays on the bus for the next guest after its
-			// guest exits.
-			state += ", on the vDPA bus with no guest, invirtio disable removes it"
-		} else if vdpa.Attached(name) {
-			state += ", on the vDPA bus"
-		} else {
-			state += ", not on the vDPA bus"
-		}
-	}
-	row("VDUSE device", state)
-
-	nets := vdpa.HostInterfaces(name)
-	if len(nets) == 0 {
-		row("host interface", "none")
-	}
-	for _, n := range nets {
-		oper, err := sysfs.Read(filepath.Join("/sys/class/net", n, "operstate"))
-		if err != nil {
-			oper = "unknown"
-		}
-		row("host interface", fmt.Sprintf("%s (%s)", n, oper))
+	if dev.Type == "input" {
+		showInputs(name, row)
+	} else {
+		showVDUSE(name, active, row)
 	}
 
 	cg := record.GuestCgroup(name)
@@ -186,4 +165,53 @@ func printable(s string) string {
 		}
 	}
 	return b.String()
+}
+
+// showVDUSE shows the state of a device's VDUSE device and its host
+// interfaces.
+func showVDUSE(name, active string, row func(label, value string)) {
+	state := "not created"
+	if vdpa.Exists(name) {
+		state = "created"
+		if vdpa.Attached(name) && active != "active" && active != "activating" {
+			// A net device stays on the bus for the next guest after its
+			// guest exits.
+			state += ", on the vDPA bus with no guest, invirtio disable removes it"
+		} else if vdpa.Attached(name) {
+			state += ", on the vDPA bus"
+		} else {
+			state += ", not on the vDPA bus"
+		}
+	}
+	row("VDUSE device", state)
+
+	nets := vdpa.HostInterfaces(name)
+	if len(nets) == 0 {
+		row("host interface", "none")
+	}
+	for _, n := range nets {
+		oper, err := sysfs.Read(filepath.Join("/sys/class/net", n, "operstate"))
+		if err != nil {
+			oper = "unknown"
+		}
+		row("host interface", fmt.Sprintf("%s (%s)", n, oper))
+	}
+}
+
+// showInputs shows the input devices that the guest of a USB controller
+// exports, each with the host input device that virtio_input made for it.
+func showInputs(name string, row func(label, value string)) {
+	paths, _ := filepath.Glob(filepath.Join("/sys/class/vduse", name+".*"))
+	if len(paths) == 0 {
+		row("input devices", "none")
+		return
+	}
+	for _, p := range paths {
+		n := filepath.Base(p)
+		state := "not on the vDPA bus"
+		if vdpa.Attached(n) {
+			state = inputName(n, false)
+		}
+		row("input device", n+": "+state)
+	}
 }

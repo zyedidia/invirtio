@@ -20,10 +20,11 @@ func cmdInstall(args []string) error {
 	initrd := fs.String("initramfs", "", "the guest's initramfs (default <guest>/initramfs/initramfs.cpio)")
 	launcher := fs.String("launcher", "", "the launcher (default invirtio-launch next to this program)")
 	gpuGuest := fs.String("gpu-guest", "", "the build directory of the guest of GPUs, with linux, modules.builtin.modinfo and initramfs/initramfs.cpio")
+	inputGuest := fs.String("input-guest", "", "the build directory of the guest of USB controllers, with linux, modules.builtin.modinfo and initramfs/initramfs.cpio")
 	dry := fs.Bool("n", false, "show the commands of each stage without running them")
 	yes := fs.Bool("y", false, "run each stage without waiting for Enter")
 	fs.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: invirtio install [-n] [-y] -guest <build dir> [-initramfs <file>] [-launcher <file>] [-gpu-guest <build dir>]\n\nInstall the guest, the launcher and this program, and with -gpu-guest the\nguest of GPUs. Each stage shows its commands and waits for Enter before it\nruns them. Running guests keep the old guest until they are disabled and\nenabled again.")
+		fmt.Fprintln(os.Stderr, "usage: invirtio install [-n] [-y] -guest <build dir> [-initramfs <file>] [-launcher <file>] [-gpu-guest <build dir>] [-input-guest <build dir>]\n\nInstall the guest, the launcher and this program, with -gpu-guest the guest\nof GPUs, and with -input-guest the guest of USB controllers. Each stage shows\nits commands and waits for Enter before it runs them. Running guests keep\nthe old guest until they are disabled and enabled again.")
 		fs.PrintDefaults()
 	}
 	fs.Parse(args)
@@ -63,6 +64,16 @@ func cmdInstall(args []string) error {
 			{filepath.Join(*gpuGuest, "linux"), gpuGuestPath, 0755},
 			{filepath.Join(*gpuGuest, "modules.builtin.modinfo"), gpuModinfoPath, 0644},
 			{filepath.Join(*gpuGuest, "initramfs", "initramfs.cpio"), gpuInitrdPath, 0644},
+		}...)
+	}
+	if *inputGuest != "" {
+		files = append(files, []struct {
+			src, dst string
+			mode     os.FileMode
+		}{
+			{filepath.Join(*inputGuest, "linux"), inputGuestPath, 0755},
+			{filepath.Join(*inputGuest, "modules.builtin.modinfo"), inputModinfoPath, 0644},
+			{filepath.Join(*inputGuest, "initramfs", "initramfs.cpio"), inputInitrdPath, 0644},
 		}...)
 	}
 	copies := []action{mkdirAction(libDir, 0755)}
@@ -117,8 +128,8 @@ func cmdInstall(args []string) error {
 }
 
 // hostChecks checks that the host kernel can run guests. A missing
-// virtio_wlan or cgroup v2 hierarchy limits what guests can do, and only
-// gives a warning.
+// virtio_wlan, virtio_input or cgroup v2 hierarchy limits what guests can
+// do, and only gives a warning.
 func hostChecks() []action {
 	return []action{
 		{
@@ -145,6 +156,15 @@ func hostChecks() []action {
 			run: func() error {
 				if err := command.Run("modprobe", "-n", "virtio_wlan"); err != nil {
 					warn("the host kernel has no virtio_wlan, so WiFi devices cannot be exported")
+				}
+				return nil
+			},
+		},
+		{
+			show: showCmd("modprobe", "-n", "virtio_input"),
+			run: func() error {
+				if err := command.Run("modprobe", "-n", "virtio_input"); err != nil {
+					warn("the host kernel has no virtio_input, so USB input devices cannot be exported")
 				}
 				return nil
 			},

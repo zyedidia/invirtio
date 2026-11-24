@@ -138,6 +138,41 @@ func TestGuestArgsGPU(t *testing.T) {
 	}
 }
 
+func TestGuestArgsInput(t *testing.T) {
+	dev := &record.Device{Address: "0000:01:00.3", Type: "input"}
+	got := strings.Join(guestArgs("input-01-00-3", dev, ""), " ")
+	want := "-u invirtio -b -d 0000:01:00.3,d0 -i /usr/lib/invirtio/initramfs-input.cpio " +
+		"-s /run/invirtio/input-01-00-3.mconsole -t 30 -e input,input-01-00-3 -l 1024 " +
+		"/usr/lib/invirtio/linux-input mem=128M"
+	if got != want {
+		t.Errorf("guestArgs =\n%s\nwant\n%s", got, want)
+	}
+	dev = &record.Device{Address: "0000:01:00.4", Type: "input", NoReset: true}
+	got = strings.Join(guestArgs("input-01-00-4", dev, ""), " ")
+	if !strings.Contains(got, "-d 0000:01:00.4,d0,noreset ") {
+		t.Errorf("guestArgs = %s, want -d 0000:01:00.4,d0,noreset", got)
+	}
+}
+
+func TestHasLetterKeys(t *testing.T) {
+	dir := t.TempDir()
+	cases := map[string]bool{
+		// A Logitech K120 keyboard.
+		"1000000000007 ff9f207ac14057ff febeffdfffefffff fffffffffffffffe": true,
+		"1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0":                                  false,
+		"":                                                                 false,
+	}
+	for text, want := range cases {
+		p := filepath.Join(dir, "key")
+		if err := os.WriteFile(p, []byte(text+"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if got := hasLetterKeys(p); got != want {
+			t.Errorf("hasLetterKeys(%q) = %v, want %v", text, got, want)
+		}
+	}
+}
+
 func TestConsoleServer(t *testing.T) {
 	master, slave, err := openPty()
 	if err != nil {
@@ -266,6 +301,7 @@ func TestStartArgs(t *testing.T) {
 
 func TestClassType(t *testing.T) {
 	cases := map[string]string{"0x028000": "wlan", "0x020000": "net", "0x010802": "", "0x0280": "wlan",
+		"0x0c0330": "input", "0x0c0320": "", "0x0c0300": "",
 		"0x030000": "gpu", "0x038000": "gpu"}
 	for class, want := range cases {
 		if got := pci.ClassType(class); got != want {

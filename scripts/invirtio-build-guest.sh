@@ -22,6 +22,13 @@
 #                 virtio-gpu device.
 #   invirtio-gpu  the guest of GPUs that invirtio install -gpu-guest takes,
 #                 the amdgpu guest with the driver guest's init.
+#   input         the guest of USB controllers that invirtio install
+#                 -input-guest takes, which exports the keyboards and mice
+#                 behind an xHCI controller as virtio-input devices, with
+#                 the driver guest's init.
+#   input-test    the input guest with uinput and a test program as its
+#                 init, which creates input devices without a controller,
+#                 and which invirtio-test test-input runs.
 #
 # usage: invirtio-build-guest.sh [-H] [-t <target>] [<build dir>]
 #
@@ -98,6 +105,15 @@ amdgpu | invirtio-gpu)
         INITRAMFS+=(-f "amdgpu/$f.bin")
     done
     ;;
+input)
+    FRAGMENTS=(driver-guest input-guest)
+    INITRAMFS=(-i "$ROOT/scripts/invirtio-guest-init")
+    ;;
+input-test)
+    FRAGMENTS=(driver-guest input-guest input-test)
+    INITRAMFS=(-i "$ROOT/build/input-guest-test")
+    make -C "$ROOT/testprogs" OUT="$ROOT/build" "$ROOT/build/input-guest-test"
+    ;;
 *)
     echo "${0##*/}: unknown target $TARGET" >&2
     exit 2
@@ -122,12 +138,16 @@ make -C "$SRC" "${MAKE_ARGS[@]}" O="$OUT" x86_64_defconfig
 (cd "$SRC" && ARCH=um scripts/kconfig/merge_config.sh -m -O "$OUT" \
     "$OUT/.config" "${PATHS[@]}")
 make -C "$SRC" "${MAKE_ARGS[@]}" O="$OUT" olddefconfig
-# An option whose dependencies the compiler does not meet drops out quietly.
-if [ -n "$HARDEN" ]; then
-    grep '^CONFIG_' "$CONFIGS/hardening.config" | while read -r line; do
+# An option whose dependencies are not met drops out quietly, such as a
+# hardening option that the compiler lacks.
+CHECK=()
+[ -n "$HARDEN" ] && CHECK+=("$CONFIGS/hardening.config")
+[[ " ${FRAGMENTS[*]} " == *" input-guest "* ]] && CHECK+=("$CONFIGS/input-guest.config")
+for f in "${CHECK[@]}"; do
+    grep '^CONFIG_' "$f" | while read -r line; do
         grep -qx "$line" "$OUT/.config" ||
             { echo "${0##*/}: $line did not take effect" >&2; exit 1; }
-    done
-fi
+    done || exit 1
+done
 make -C "$SRC" "${MAKE_ARGS[@]}" O="$OUT" -j"$(nproc)"
 "$ROOT/scripts/mkinitramfs.sh" "${INITRAMFS[@]}" "$OUT" "$OUT/initramfs"

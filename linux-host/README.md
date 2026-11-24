@@ -1,14 +1,17 @@
 This is the Linux host tree for InvirtIO. The host runs this kernel, which
 allows more virtio devices and features to be used from VDUSE.
 
-Currently this tree contains three VDUSE patches. Two allow virtio-gpu and
-virtio-wlan devices, and the other falls back to an unbound workqueue when
-none of a queue's affinity CPUs is online. It also adds the `virtio_wlan`
-host driver.
+This tree's VDUSE patches allow virtio-gpu and virtio-wlan devices, and fall
+back to an unbound workqueue when none of a queue's affinity CPUs is online.
+It also adds the `virtio_wlan` host driver. VDUSE also allows ephemeral
+virtio-input devices, which it removes when the process that serves them
+releases the device's file, or with their creator's control file if they
+were never opened, and `virtio_input` is hardened against a malicious
+device.
 
 The kernel is built in `build/` from the Debian kernel's configuration, with
-`vdpa`, `vduse`, `virtio_vdpa` and `virtio_wlan` as modules and without debug
-information:
+`vdpa`, `vduse`, `virtio_vdpa`, `virtio_wlan` and `virtio_input` as modules
+and without debug information:
 
 ```
 cd linux
@@ -19,7 +22,8 @@ scripts/config --file ../build/.config \
     --disable DEBUG_INFO_DWARF5 --disable DEBUG_INFO_DWARF4 \
     --disable DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT --enable DEBUG_INFO_NONE \
     --set-str LOCALVERSION "-invirtio" \
-    --module VDPA --module VDPA_USER --module VIRTIO_VDPA --module VIRTIO_WLAN
+    --module VDPA --module VDPA_USER --module VIRTIO_VDPA --module VIRTIO_WLAN \
+    --module VIRTIO_INPUT
 make O=../build olddefconfig
 make O=../build -j$(nproc)
 sudo make O=../build modules_install

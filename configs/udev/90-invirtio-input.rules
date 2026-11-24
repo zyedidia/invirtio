@@ -1,0 +1,19 @@
+# For an input guest that invirtio-launch runs by hand. A guest that the
+# invirtio service runs needs no rule, since the service attaches its devices
+# the same way.
+#
+# Attach the virtio-input devices that an input guest creates, once VDUSE
+# reports that their queues are set up. The rule checks the device type and
+# that the device is ephemeral, which VDUSE reports, and not the name, which
+# the guest chooses. VDUSE allows a virtio-input device only as ephemeral,
+# and removes it from the vDPA bus itself when the guest closes it.
+#
+# The bounce region is lowered from 64 MB to 1 MB, since the device's buffers
+# are 8 bytes each.
+#
+# For a stricter policy, such as asking the user before a new keyboard is
+# attached, replace the RUN with a program that decides.
+ACTION=="change", SUBSYSTEM=="vduse", ENV{VDUSE_READY}=="1", \
+    ATTR{device_id}=="18", ATTR{ephemeral}=="1", \
+    ATTR{bounce_size}="1048576", \
+    RUN+="/usr/sbin/vdpa dev add name $kernel mgmtdev vduse"

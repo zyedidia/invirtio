@@ -18,7 +18,7 @@ import (
 func cmdList(args []string) error {
 	fs := flag.NewFlagSet("list", flag.ExitOnError)
 	fs.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: invirtio list\n\nList the host's WiFi, Ethernet and display devices, the host driver that\nhas each now, the guest driver that would drive it, and the name it is\nenabled as.")
+		fmt.Fprintln(os.Stderr, "usage: invirtio list\n\nList the host's WiFi, Ethernet, display and USB xHCI controllers, the host\ndriver that has each now, the guest driver that would drive it, and the\nname it is enabled as.")
 	}
 	fs.Parse(args)
 	if fs.NArg() != 0 {
@@ -83,10 +83,10 @@ func cmdList(args []string) error {
 	w.Flush()
 
 	if !found {
-		fmt.Println("The host has no WiFi, Ethernet or display devices on PCI.")
+		fmt.Println("The host has no WiFi, Ethernet, display or USB xHCI controllers on PCI.")
 	}
 	if missing {
-		fmt.Println("\nA guest is not installed, so its drivers are unknown. Run invirtio install, with -gpu-guest for GPUs.")
+		fmt.Println("\nA guest is not installed, so its drivers are unknown. Run invirtio install, with -gpu-guest for GPUs and -input-guest for USB controllers.")
 	}
 	return nil
 }

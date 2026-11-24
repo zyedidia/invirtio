@@ -22,6 +22,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"invirtio/internal/command"
+	"invirtio/internal/pci"
 	"invirtio/internal/record"
 	"invirtio/internal/sysfs"
 	"invirtio/internal/vdpa"
@@ -49,7 +50,10 @@ func cmdRun(args []string) error {
 	}
 	kernel, _, _ := guestFiles(dev.Type)
 	if _, err := os.Stat(kernel); err != nil {
-		return fmt.Errorf("the guest of a %s device is not installed, run invirtio install", dev.Type)
+		return guestMissing(dev.Type)
+	}
+	if noResetDevices[pci.IDs(dev.Address)] {
+		dev.NoReset = true
 	}
 	return supervise(name, dev)
 }
@@ -62,6 +66,8 @@ func modules(typ string) []string {
 		mods = append(mods, "virtio_wlan")
 	case "gpu":
 		mods = append(mods, "virtio_gpu")
+	case "input":
+		mods = append(mods, "virtio_input")
 	}
 	return mods
 }
@@ -75,10 +81,25 @@ func guestArgs(name string, dev *record.Device, cgroup string) []string {
 	if dev.WCBars != "" {
 		device += ",wc_bars=" + dev.WCBars
 	}
+	// vfio-pci keeps a USB controller in D0 rather than in D3hot while no
+	// guest has it open, and does not reset a NoReset device.
+	if dev.Type == "input" {
+		device += ",d0"
+	}
+	if dev.NoReset {
+		device += ",noreset"
+	}
 	args := []string{
 		"-u", guestUser, "-b", "-d", device, "-i", initrd,
 		"-s", record.MconsolePath(name), "-t", "30",
-		"-e", fmt.Sprintf("%s,%s,log=%s", dev.Type, name, logPath(name)),
+	}
+	// The guest of a USB controller creates an ephemeral virtio-input
+	// device, <name>.<n>, for each input device behind the controller, with
+	// no in-flight log, and the launcher gives it vduse_input.prefix.
+	if dev.Type == "input" {
+		args = append(args, "-e", "input,"+name)
+	} else {
+		args = append(args, "-e", fmt.Sprintf("%s,%s,log=%s", dev.Type, name, logPath(name)))
 	}
 	// A guest with vfio_uml.eager_dma=1 pins all of its RAM, and a GPU's
 	// guest pins the BOs that the GPU reaches in system memory.
@@ -89,11 +110,14 @@ func guestArgs(name string, dev *record.Device, cgroup string) []string {
 	if dev.IRQCPUs != "" {
 		args = append(args, "-a", dev.IRQCPUs)
 	}
-	backend := "vduse_guest.device=" + dev.Type + "," + name
-	for _, opt := range dev.Options {
-		backend += "," + opt
+	args = append(args, kernel, "mem="+dev.GuestMemory())
+	if dev.Type != "input" {
+		backend := "vduse_guest.device=" + dev.Type + "," + name
+		for _, opt := range dev.Options {
+			backend += "," + opt
+		}
+		args = append(args, backend)
 	}
-	args = append(args, kernel, "mem="+dev.GuestMemory(), backend)
 	return append(args, dev.Args...)
 }
 
@@ -120,14 +144,19 @@ func supervise(name string, dev *record.Device) error {
 		return err
 	}
 	defer lock.Close()
-	if err := mountLogDir(name); err != nil {
-		return fmt.Errorf("cannot mount the tmpfs for the in-flight log: %v", err)
+	// The input devices of a USB controller are ephemeral. VDUSE removes
+	// each one when its guest closes it or exits, and they have no log.
+	input := dev.Type == "input"
+	if !input {
+		if err := mountLogDir(name); err != nil {
+			return fmt.Errorf("cannot mount the tmpfs for the in-flight log: %v", err)
+		}
 	}
 
 	// A wlan or gpu device cannot be taken over by a new guest, so one that
 	// an earlier guest left on the bus is removed. A net device stays, and
 	// the guest reconnects to it.
-	if dev.Type != "net" {
+	if dev.Type != "net" && !input {
 		cleanup(name, dev.Type == "gpu")
 	}
 
@@ -224,7 +253,7 @@ func supervise(name string, dev *record.Device) error {
 	}()
 
 	var launcherGone atomic.Bool
-	att := startAttacher(name, dev.Type, &launcherGone)
+	att := startAttacher(name, dev, &launcherGone)
 
 	exited := make(chan error, 1)
 	go func() {
@@ -248,6 +277,16 @@ wait:
 				stopping = true
 				break wait
 			default:
+			}
+			if !stopping && input {
+				// The guest's exit fails the host's messages to an input
+				// device, which ends an add that waits for them. The
+				// launcher kills the guest on a second signal.
+				stopping = true
+				logf("stopping the guest of %s", name)
+				cmd.Process.Signal(syscall.SIGTERM)
+				att.stop()
+				continue
 			}
 			if !stopping {
 				stopping = true
@@ -275,7 +314,9 @@ wait:
 				failed = true
 				logf("stopping the guest of %s, whose device did not reach the host", name)
 				att.stop()
-				vdpa.Remove(name, launcherGone.Load())
+				if !input {
+					vdpa.Remove(name, launcherGone.Load())
+				}
 				cmd.Process.Signal(syscall.SIGTERM)
 			}
 		}
@@ -288,7 +329,7 @@ wait:
 	}
 	// VDUSE takes a device onto the bus without its guest, so one that the
 	// attacher adds now waits for the message timeout, which is lowered.
-	if !vdpa.Attached(name) && vdpa.Exists(name) {
+	if !input && !vdpa.Attached(name) && vdpa.Exists(name) {
 		sysfs.Write(filepath.Join("/sys/class/vduse", name, "msg_timeout"), "1")
 	}
 	att.stop()
@@ -313,7 +354,7 @@ wait:
 			"--unit=invirtio-display-"+name, binPath, "display", "off", name); err != nil {
 			warn("%v", err)
 		}
-	} else if stopping || dev.Type != "net" || !live || !vdpa.Attached(name) {
+	} else if !input && (stopping || dev.Type != "net" || !live || !vdpa.Attached(name)) {
 		// A net device stays on the bus only if a live guest had it there
 		// and it is still there.
 		cleanup(name, dev.Type == "gpu" && !released)
@@ -398,8 +439,13 @@ type attacher struct {
 	failed chan struct{}
 }
 
-func startAttacher(name, typ string, launcherGone *atomic.Bool) *attacher {
+func startAttacher(name string, dev *record.Device, launcherGone *atomic.Bool) *attacher {
 	a := &attacher{done: make(chan struct{}), failed: make(chan struct{})}
+	typ := dev.Type
+	if typ == "input" {
+		go a.attachInputs(name, dev.Inputs, launcherGone)
+		return a
+	}
 	go func() {
 		defer close(a.done)
 		ok := false
@@ -463,6 +509,147 @@ func startAttacher(name, typ string, launcherGone *atomic.Bool) *attacher {
 		}
 	}()
 	return a
+}
+
+// The bounce region of an input device in bytes, since the device's buffers
+// are 8 bytes each.
+const inputBounceSize = 1 << 20
+
+// attachInputs attaches the input devices <name>.<n> that the guest of a USB
+// controller creates, as they appear, until it is stopped. A device's type
+// and whether it is ephemeral come from VDUSE, not from its name, which the
+// guest chooses. The service is ready once the guest exports a device for
+// each ID in want. After attachTimeout, it is ready with a warning if any
+// exported device has become a host input device, since a guest that lacks
+// a host driver's changes to a device's ID still drives the others, and
+// fails otherwise. A device that refuses the add, since its guest has not
+// set up its queues, is tried again less often each time.
+func (a *attacher) attachInputs(name string, want []string, launcherGone *atomic.Bool) {
+	defer close(a.done)
+	a.mu.Lock()
+	a.live = !launcherGone.Load()
+	a.mu.Unlock()
+	// No vdpa dev del follows a stop, so the lock is not held across an
+	// add, and a stop waits for one add at most.
+	deadline := time.Now().Add(attachTimeout)
+	ready, exported := false, false
+	announced := map[string]bool{}
+	failures := map[string]int{}
+	retry := map[string]time.Time{}
+	for {
+		paths, _ := filepath.Glob(filepath.Join("/sys/class/vduse", name+".*"))
+		for _, p := range paths {
+			if a.isStopped() {
+				return
+			}
+			// Past the deadline, the service is ready or fails before
+			// another add.
+			if !ready && time.Now().After(deadline) {
+				break
+			}
+			n := filepath.Base(p)
+			id, _ := sysfs.Read(filepath.Join(p, "device_id"))
+			eph, _ := sysfs.Read(filepath.Join(p, "ephemeral"))
+			if id != "18" || eph != "1" {
+				continue
+			}
+			if !vdpa.Attached(n) {
+				if time.Now().Before(retry[n]) {
+					continue
+				}
+				// VDUSE takes the setting only before the device is on the
+				// bus.
+				sysfs.Write(filepath.Join(p, "bounce_size"), strconv.Itoa(inputBounceSize))
+				if vdpa.Add(n) != nil {
+					failures[n]++
+					retry[n] = time.Now().Add(100 * time.Millisecond << min(failures[n], 6))
+					continue
+				}
+				delete(failures, n)
+				delete(retry, n)
+				announced[n] = false
+			}
+			if err := vdpa.BindVirtio(n); err != nil {
+				continue
+			}
+			if !announced[n] {
+				announced[n] = true
+				logf("%s is on the vDPA bus, host input device %s", n, inputName(n, true))
+			}
+		}
+		for n := range announced {
+			if !vdpa.Exists(n) {
+				delete(announced, n)
+			}
+		}
+		for n := range failures {
+			if !vdpa.Exists(n) {
+				delete(failures, n)
+				delete(retry, n)
+			}
+		}
+		if a.isStopped() {
+			return
+		}
+		missing, have := missingInputs(name, want)
+		exported = exported || have > 0
+		if !ready && len(missing) == 0 {
+			ready = true
+			notifyReady()
+		}
+		if !ready && time.Now().After(deadline) {
+			list := strings.Join(missing, ", ")
+			if !exported {
+				warn("the guest did not export the input devices %s within %v", list, attachTimeout)
+				close(a.failed)
+				return
+			}
+			warn("the guest did not export the input devices %s within %v, but exported others", list, attachTimeout)
+			ready = true
+			notifyReady()
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// missingInputs returns the IDs in want, as vendor:product, that no input
+// device of a USB controller's guest has on the host, and the number of
+// those host input devices.
+func missingInputs(name string, want []string) ([]string, int) {
+	have := map[string]bool{}
+	nodes, _ := filepath.Glob(filepath.Join("/sys/bus/vdpa/devices", name+".*", "virtio*", "input", "input*"))
+	for _, n := range nodes {
+		vendor, err1 := sysfs.Read(filepath.Join(n, "id", "vendor"))
+		product, err2 := sysfs.Read(filepath.Join(n, "id", "product"))
+		if err1 == nil && err2 == nil {
+			have[vendor+":"+product] = true
+		}
+	}
+	var missing []string
+	for _, w := range want {
+		if !have[w] {
+			missing = append(missing, w)
+		}
+	}
+	return missing, len(nodes)
+}
+
+// inputName returns the name of the host input device that virtio_input made
+// for a VDUSE device, or "none". With wait, it gives virtio_input a moment to
+// probe.
+func inputName(vduse string, wait bool) string {
+	for i := 0; ; i++ {
+		files, _ := filepath.Glob(filepath.Join("/sys/bus/vdpa/devices", vduse, "virtio*/input/input*/name"))
+		for _, f := range files {
+			if n, err := sysfs.Read(f); err == nil {
+				return printable(n)
+			}
+		}
+		if !wait || i == 10 {
+			return "none"
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 func (a *attacher) isStopped() bool {
