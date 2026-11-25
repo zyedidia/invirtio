@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
 	"os/user"
 	"path/filepath"
 	"regexp"
@@ -163,8 +164,9 @@ func cmdEnable(args []string) error {
 			return fmt.Errorf("every keyboard of the host is behind %s, so a guest that fails leaves the host without one. "+
 				"Plug a keyboard into another controller, or make sure you can log in remotely and use -force", addr)
 		}
-		// The guest has no storage drivers, so a disk behind the
-		// controller would leave its mounts with no device.
+		// The guest exports a disk behind the controller as a new host
+		// disk, so the mounts of the host's own disk would lose their
+		// device.
 		if uses := pci.InUse(addr); len(uses) > 0 {
 			return fmt.Errorf("%s is in use on the host: %s", addr, strings.Join(uses, ", "))
 		}
@@ -226,11 +228,13 @@ func cmdEnable(args []string) error {
 	} else if typ == "input" {
 		notes := "The transient service " + unit + " moves the controller to\n" +
 			"vfio-pci, starts the guest as the " + guestUser + " user, and attaches each\n" +
-			"input device that the guest creates, " + *name + ".<n>, with vdpa dev add.\n" +
-			"It lasts until the device is disabled or the host reboots. Its log:\n" +
+			"input device that the guest creates, " + *name + ".<n>, and each disk,\n" +
+			*name + ".disk<n>, with vdpa dev add. It lasts until the device is disabled\n" +
+			"or the host reboots. Its log:\n" +
 			"journalctl -u " + unit + "\n\n" +
-			"USB devices on the controller other than input devices, such as disks,\n" +
-			"stop working on the host until the controller is disabled."
+			"USB devices on the controller other than input devices and disks, such as\n" +
+			"sound cards and webcams, stop working on the host until the controller is\n" +
+			"disabled."
 		back, lost := hostInputDevices(addr)
 		if len(back) > 0 {
 			notes += "\n\nThe host drives these input devices on the controller now, which stop\n" +
@@ -385,7 +389,11 @@ func guestStages(name string, dev *record.Device) []stage {
 		"the guest."
 	if dev.Type == "input" {
 		stopNotes = "On stop, the service stops the guest, and VDUSE removes its input\n" +
-			"devices from the host."
+			"devices and disks from the host."
+		if uses := guestDiskUses(name); len(uses) > 0 {
+			stopNotes += " The guest's disks are in use, and lose what is not\n" +
+				"written yet: " + strings.Join(uses, ", ") + "."
+		}
 	}
 	return []stage{
 		{
@@ -681,6 +689,29 @@ func hostInputIDs(addr string) ([]string, int) {
 		ids = append(ids, id)
 	}
 	return ids, n
+}
+
+// guestDiskUses returns the mounts and the swap on the host disks that the
+// guest of a USB controller exports, their partitions and the device-mapper
+// devices on them.
+func guestDiskUses(name string) []string {
+	var uses []string
+	disks, _ := filepath.Glob(filepath.Join("/sys/bus/vdpa/devices", name+".disk*", "virtio*", "block", "*"))
+	for _, d := range disks {
+		out, _ := exec.Command("lsblk", "-nro", "PATH,MOUNTPOINT", "/dev/"+filepath.Base(d)).Output()
+		for _, line := range strings.Split(string(out), "\n") {
+			f := strings.Fields(line)
+			if len(f) != 2 {
+				continue
+			}
+			if f[1] == "[SWAP]" {
+				uses = append(uses, f[0]+" is active swap")
+			} else {
+				uses = append(uses, f[0]+" is mounted at "+f[1])
+			}
+		}
+	}
+	return uses
 }
 
 // behindUSBHID reports whether a device's path passes through a USB

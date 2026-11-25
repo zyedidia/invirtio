@@ -24,11 +24,15 @@
 #                 the amdgpu guest with the driver guest's init.
 #   input         the guest of USB controllers that invirtio install
 #                 -input-guest takes, which exports the keyboards and mice
-#                 behind an xHCI controller as virtio-input devices, with
-#                 the driver guest's init.
+#                 behind an xHCI controller as virtio-input devices and its
+#                 disks as virtio-blk devices, with the driver guest's init.
 #   input-test    the input guest with uinput and a test program as its
 #                 init, which creates input devices without a controller,
 #                 and which invirtio-test test-input runs.
+#   storage-test  the input guest with a mass storage gadget on dummy_hcd
+#                 and a test script as its init, which gives it USB disks
+#                 without a controller, and which invirtio-test
+#                 test-storage runs.
 #
 # usage: invirtio-build-guest.sh [-H] [-t <target>] [<build dir>]
 #
@@ -113,6 +117,10 @@ input-test)
     FRAGMENTS=(driver-guest input-guest input-test)
     INITRAMFS=(-i "$ROOT/build/input-guest-test")
     make -C "$ROOT/testprogs" OUT="$ROOT/build" "$ROOT/build/input-guest-test"
+    ;;
+storage-test)
+    FRAGMENTS=(driver-guest input-guest storage-test)
+    INITRAMFS=(-i "$ROOT/testprogs/storage-guest-test.sh")
     ;;
 *)
     echo "${0##*/}: unknown target $TARGET" >&2

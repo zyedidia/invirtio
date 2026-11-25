@@ -4,10 +4,10 @@ allows more virtio devices and features to be used from VDUSE.
 This tree's VDUSE patches allow virtio-gpu and virtio-wlan devices, and fall
 back to an unbound workqueue when none of a queue's affinity CPUs is online.
 It also adds the `virtio_wlan` host driver. VDUSE also allows ephemeral
-virtio-input devices, which it removes when the process that serves them
-releases the device's file, or with their creator's control file if they
-were never opened, and `virtio_input` is hardened against a malicious
-device.
+virtio-input and virtio-blk devices, which it removes when the process that
+serves them releases the device's file, or with their creator's control file
+if they were never opened, and `virtio_input` and `virtio_blk` are hardened
+against a malicious device.
 
 The kernel is built in `build/` from the Debian kernel's configuration, with
 `vdpa`, `vduse`, `virtio_vdpa`, `virtio_wlan` and `virtio_input` as modules

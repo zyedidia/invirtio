@@ -198,20 +198,27 @@ func showVDUSE(name, active string, row func(label, value string)) {
 	}
 }
 
-// showInputs shows the input devices that the guest of a USB controller
-// exports, each with the host input device that virtio_input made for it.
+// showInputs shows the input devices and the disks that the guest of a USB
+// controller exports, each with the host device that virtio_input or
+// virtio_blk made for it.
 func showInputs(name string, row func(label, value string)) {
 	paths, _ := filepath.Glob(filepath.Join("/sys/class/vduse", name+".*"))
 	if len(paths) == 0 {
-		row("input devices", "none")
+		row("input devices", "none, and no disks")
 		return
 	}
 	for _, p := range paths {
 		n := filepath.Base(p)
-		state := "not on the vDPA bus"
-		if vdpa.Attached(n) {
+		id, _ := sysfs.Read(filepath.Join(p, "device_id"))
+		label, state := "input device", "not on the vDPA bus"
+		if id == "2" {
+			label = "disk"
+		}
+		if vdpa.Attached(n) && id == "2" {
+			state = diskName(n, false)
+		} else if vdpa.Attached(n) {
 			state = inputName(n, false)
 		}
-		row("input device", n+": "+state)
+		row(label, n+": "+state)
 	}
 }

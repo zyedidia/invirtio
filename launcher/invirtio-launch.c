@@ -116,26 +116,64 @@ static int nr_devices;
 static struct export exports[MAX_EXPORTS];
 static int nr_exports;
 
+#ifndef VIRTIO_ID_INPUT
+#define VIRTIO_ID_INPUT 18
+#endif
+
 /*
- * The prefix under which the guest may create ephemeral virtio-input
- * devices, named <prefix>.<n> for n below INPUT_MAX_DEVICES, or NULL. The
- * guest creates them as input devices appear, so their requests draw on a
- * bucket of tokens that refills over time instead of on the run's budget.
+ * The kinds of ephemeral device that the guest may create at runtime under
+ * a prefix that -e <type>,<prefix> gives: virtio-input devices named
+ * <prefix>.<n> and virtio-blk devices named <prefix>.disk<n>, for n below
+ * EPHEMERAL_MAX_DEVICES. The guest creates them as its devices appear, so
+ * their requests draw on a bucket of tokens that refills over time instead
+ * of on the run's budget. A device may offer only the device features in
+ * device_features, which for a disk leave out the virtio-blk features with
+ * the most configuration for the host driver to parse.
  */
-#define INPUT_MAX_DEVICES 16
-#define INPUT_TOKENS 64
-#define INPUT_TOKENS_PER_SEC 4
-static const char *input_prefix;
+#define EPHEMERAL_MAX_DEVICES 16
+#define EPHEMERAL_TOKENS 64
+#define EPHEMERAL_TOKENS_PER_SEC 4
+/* The feature bits that belong to the device type rather than the transport. */
+#define DEVICE_FEATURES (0xffffffULL | (~0ULL << 50))
+#define BLK_FEATURE_SEG_MAX (1ULL << 2)
+#define BLK_FEATURE_RO (1ULL << 5)
+#define BLK_FEATURE_BLK_SIZE (1ULL << 6)
+#define BLK_FEATURE_FLUSH (1ULL << 9)
 /*
- * The state of each input device name: the guest may open a device that this
- * launcher created once, and destroy it only before that. VDUSE removes an
- * opened device when the guest closes it, after which another launcher with
- * the same prefix could create the name again.
+ * The state of each name: the guest may open a device that this launcher
+ * created once, and destroy it only before that. VDUSE removes an opened
+ * device when the guest closes it, after which another launcher with the
+ * same prefix could create the name again.
  */
-enum { INPUT_NONE, INPUT_CREATED, INPUT_OPENED };
-static unsigned char input_state[INPUT_MAX_DEVICES];
-static double input_tokens = INPUT_TOKENS;
-static struct timespec input_tokens_time;
+enum { EPHEMERAL_NONE, EPHEMERAL_CREATED, EPHEMERAL_OPENED };
+struct ephemeral_kind {
+	const char *type;
+	/* The guest's parameter that gets the prefix. */
+	const char *param;
+	/* What a name has between the prefix's dot and the number. */
+	const char *infix;
+	uint32_t device_id;
+	uint32_t vq_num;
+	uint64_t device_features;
+	const char *prefix;
+	unsigned char state[EPHEMERAL_MAX_DEVICES];
+};
+static struct ephemeral_kind ephemeral_kinds[] = {
+	{
+		.type = "input", .param = "vduse_input.prefix", .infix = "",
+		.device_id = VIRTIO_ID_INPUT, .vq_num = 2,
+	},
+	{
+		.type = "storage", .param = "vduse_storage.prefix",
+		.infix = "disk", .device_id = VIRTIO_ID_BLOCK, .vq_num = 1,
+		.device_features = BLK_FEATURE_SEG_MAX | BLK_FEATURE_RO |
+				   BLK_FEATURE_BLK_SIZE | BLK_FEATURE_FLUSH,
+	},
+};
+#define NR_EPHEMERAL_KINDS \
+	(int)(sizeof(ephemeral_kinds) / sizeof(ephemeral_kinds[0]))
+static double ephemeral_tokens = EPHEMERAL_TOKENS;
+static struct timespec ephemeral_tokens_time;
 /* The VDUSE control device, which the guest never holds. */
 static int vduse_control = -1;
 static dev_t vduse_control_rdev;
@@ -198,6 +236,11 @@ static void usage(void)
 "                devices come and go. The guest gets vduse_input.prefix.\n"
 "                VDUSE removes each device when the guest closes it or\n"
 "                exits. At most one input prefix can be given\n"
+"  -e storage,<prefix>\n"
+"                the same for ephemeral virtio-blk devices named\n"
+"                <prefix>.disk<n>, as the guest's disks come and go, with\n"
+"                vduse_storage.prefix. At most one storage prefix can be\n"
+"                given\n"
 "  -i <file>     the initramfs, passed as initrd=fd:<n>\n"
 "  -l <MiB>      the guest's RLIMIT_MEMLOCK, which bounds the DMA memory that\n"
 "                each of its processes pins (default 256)\n"
@@ -560,7 +603,8 @@ static int open_free_group(const char *addr)
 {
 	char path[PATH_MAX], link[PATH_MAX];
 	ssize_t n;
-	char *base;
+	char *base, *end;
+	long group;
 	int fd, i;
 
 	snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/iommu_group",
@@ -570,7 +614,13 @@ static int open_free_group(const char *addr)
 		return -1;
 	link[n] = '\0';
 	base = strrchr(link, '/');
-	snprintf(path, sizeof(path), "/dev/vfio/%s", base ? base + 1 : link);
+	base = base ? base + 1 : link;
+	group = strtol(base, &end, 10);
+	if (*end || end == base) {
+		errno = ENOENT;
+		return -1;
+	}
+	snprintf(path, sizeof(path), "/dev/vfio/%ld", group);
 	for (i = 0; i < 50; i++) {
 		fd = open(path, O_RDWR | O_CLOEXEC);
 		if (fd >= 0 || errno != EBUSY)
@@ -819,24 +869,42 @@ static void parse_user(const char *s)
 
 static bool splits_args(const char *s);
 
-/* Parse -e <type>,<name>,log=<file> or -e input,<prefix>. */
+/* Whether -e gives any ephemeral devices. */
+static bool have_ephemeral(void)
+{
+	int k;
+
+	for (k = 0; k < NR_EPHEMERAL_KINDS; k++) {
+		if (ephemeral_kinds[k].prefix)
+			return true;
+	}
+	return false;
+}
+
+/* Parse -e <type>,<name>,log=<file> or -e <kind>,<prefix>. */
 static void parse_export(char *arg)
 {
 	struct export *e = &exports[nr_exports];
 	char *name, *log;
 	size_t i, n = sizeof(export_types) / sizeof(export_types[0]);
-	int j;
+	int j, k;
 
-	if (!strncmp(arg, "input,", 6)) {
-		name = arg + 6;
-		if (input_prefix)
-			die("only one input prefix can be given");
-		/* <prefix>.<n> must be a valid name, as below. */
-		if (!name[0] || strlen(name) + 4 > VDUSE_NAME_MAX ||
+	for (k = 0; k < NR_EPHEMERAL_KINDS; k++) {
+		struct ephemeral_kind *kind = &ephemeral_kinds[k];
+		size_t len = strlen(kind->type);
+
+		if (strncmp(arg, kind->type, len) || arg[len] != ',')
+			continue;
+		name = arg + len + 1;
+		if (kind->prefix)
+			die("only one %s prefix can be given", kind->type);
+		/* <prefix>.<infix><n> must be a valid name, as below. */
+		if (!name[0] ||
+		    strlen(name) + strlen(kind->infix) + 4 > VDUSE_NAME_MAX ||
 		    strchr(name, '/') || strchr(name, ',') ||
 		    splits_args(name))
-			die("'%s' is not a valid input prefix", name);
-		input_prefix = name;
+			die("'%s' is not a valid %s prefix", name, kind->type);
+		kind->prefix = name;
 		return;
 	}
 
@@ -875,7 +943,6 @@ static void parse_export(char *arg)
 
 #define DEVICE_PARAM "vduse_guest.device"
 #define BROKER_PARAM "vduse_uml.broker_fd"
-#define INPUT_PARAM "vduse_input.prefix"
 
 /*
  * Return whether arg sets the kernel parameter name. The kernel takes '-'
@@ -945,18 +1012,21 @@ static void check_device_args(int argc, char **argv)
 {
 	bool given[MAX_EXPORTS] = { false };
 	struct export *e;
-	int i;
+	int i, k;
 
 	for (i = 1; i < argc && strcmp(argv[i], "--"); i++) {
-		if ((nr_exports || input_prefix) && splits_args(argv[i]))
+		if ((nr_exports || have_ephemeral()) && splits_args(argv[i]))
 			die("'%s' has a space, a quote or a control character, which could give the kernel another argument",
 			    argv[i]);
 		if (is_param(argv[i], BROKER_PARAM))
 			die("'%s' gives the broker's fd, which the launcher passes",
 			    argv[i]);
-		if (is_param(argv[i], INPUT_PARAM))
-			die("'%s' gives the input prefix, which the launcher passes from -e input,<prefix>",
-			    argv[i]);
+		for (k = 0; k < NR_EPHEMERAL_KINDS; k++) {
+			if (is_param(argv[i], ephemeral_kinds[k].param))
+				die("'%s' gives the %s prefix, which the launcher passes from -e %s,<prefix>",
+				    argv[i], ephemeral_kinds[k].type,
+				    ephemeral_kinds[k].type);
+		}
 		if (!is_param(argv[i], DEVICE_PARAM))
 			continue;
 		e = arg_export(argv[i]);
@@ -1179,7 +1249,7 @@ static void open_guest_fds(struct guest_fds *fds)
 	broker_requests = 0;
 	fds->broker = -1;
 	fds->broker_guest = -1;
-	if (nr_exports || input_prefix) {
+	if (nr_exports || have_ephemeral()) {
 		int pair[2];
 
 		if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0,
@@ -1241,7 +1311,7 @@ static char **guest_argv(int argc, char **argv, struct guest_fds *fds)
 	bool init_args = false;
 	int i, n = 0;
 
-	if (argc + nr_devices + 12 > MAX_ARGS)
+	if (argc + nr_devices + 11 + NR_EPHEMERAL_KINDS > MAX_ARGS)
 		die("too many arguments");
 
 	args[n++] = argv[0];
@@ -1267,8 +1337,11 @@ static char **guest_argv(int argc, char **argv, struct guest_fds *fds)
 	}
 	if (fds->broker_guest >= 0)
 		args[n++] = format(BROKER_PARAM "=%d", fds->broker_guest);
-	if (input_prefix)
-		args[n++] = format(INPUT_PARAM "=%s", input_prefix);
+	for (i = 0; i < NR_EPHEMERAL_KINDS; i++) {
+		if (ephemeral_kinds[i].prefix)
+			args[n++] = format("%s=%s", ephemeral_kinds[i].param,
+					   ephemeral_kinds[i].prefix);
+	}
 	for (i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "--"))
 			init_args = true;
@@ -1876,9 +1949,6 @@ struct broker_request {
  */
 #define BROKER_API_VERSION_2 2
 
-#ifndef VIRTIO_ID_INPUT
-#define VIRTIO_ID_INPUT 18
-#endif
 #ifndef VDUSE_DEV_F_EPHEMERAL
 #define VDUSE_DEV_F_EPHEMERAL (1 << 0)
 #endif
@@ -2002,99 +2072,118 @@ static int vduse_open(const char *name, int *fd)
 }
 
 /*
- * Return n if name is <prefix>.<n> for the input prefix, with n a number
- * below INPUT_MAX_DEVICES written without leading zeros, and -1 otherwise.
+ * Return n if name is <prefix>.<infix><n> for the prefix of an ephemeral
+ * kind, with n a number below EPHEMERAL_MAX_DEVICES written without leading
+ * zeros, and the kind in *kind, and -1 otherwise.
  */
-static int input_index(const char *name)
+static int ephemeral_index(const char *name, struct ephemeral_kind **kind)
 {
-	size_t len = input_prefix ? strlen(input_prefix) : 0;
-	const char *num = name + len + 1;
+	const char *num;
 	unsigned long n;
+	size_t len;
 	char *end;
+	int k;
 
-	if (!input_prefix || strncmp(name, input_prefix, len) ||
-	    name[len] != '.' || *num < '0' || *num > '9' ||
-	    (num[0] == '0' && num[1]))
-		return -1;
-	n = strtoul(num, &end, 10);
-	return !*end && n < INPUT_MAX_DEVICES ? (int)n : -1;
+	for (k = 0; k < NR_EPHEMERAL_KINDS; k++) {
+		struct ephemeral_kind *kk = &ephemeral_kinds[k];
+
+		if (!kk->prefix)
+			continue;
+		len = strlen(kk->prefix);
+		if (strncmp(name, kk->prefix, len) || name[len] != '.' ||
+		    strncmp(name + len + 1, kk->infix, strlen(kk->infix)))
+			continue;
+		num = name + len + 1 + strlen(kk->infix);
+		if (*num < '0' || *num > '9' || (num[0] == '0' && num[1]))
+			continue;
+		n = strtoul(num, &end, 10);
+		if (*end || n >= EPHEMERAL_MAX_DEVICES)
+			continue;
+		*kind = kk;
+		return (int)n;
+	}
+	return -1;
 }
 
-static bool is_input_name(const char *name)
+static bool is_ephemeral_name(const char *name)
 {
-	return input_index(name) >= 0;
+	struct ephemeral_kind *kind;
+
+	return ephemeral_index(name, &kind) >= 0;
 }
 
 /*
- * Take a token for an input device's creation, from a bucket that refills
- * at INPUT_TOKENS_PER_SEC up to INPUT_TOKENS. Every creation and removal
- * adds and removes sysfs entries and sends uevents on the host. Opening and
- * destroying cost nothing, so that a device that was created can always be
- * opened or cleaned up.
+ * Take a token for an ephemeral device's creation, from a bucket that
+ * refills at EPHEMERAL_TOKENS_PER_SEC up to EPHEMERAL_TOKENS. Every creation
+ * and removal adds and removes sysfs entries and sends uevents on the host.
+ * Opening and destroying cost nothing, so that a device that was created can
+ * always be opened or cleaned up.
  */
-static bool take_input_token(void)
+static bool take_ephemeral_token(void)
 {
 	struct timespec now;
 	double elapsed;
 
 	clock_gettime(CLOCK_MONOTONIC, &now);
-	if (input_tokens_time.tv_sec || input_tokens_time.tv_nsec) {
-		elapsed = (now.tv_sec - input_tokens_time.tv_sec) +
-			  (now.tv_nsec - input_tokens_time.tv_nsec) / 1e9;
-		input_tokens += elapsed * INPUT_TOKENS_PER_SEC;
-		if (input_tokens > INPUT_TOKENS)
-			input_tokens = INPUT_TOKENS;
+	if (ephemeral_tokens_time.tv_sec || ephemeral_tokens_time.tv_nsec) {
+		elapsed = (now.tv_sec - ephemeral_tokens_time.tv_sec) +
+			  (now.tv_nsec - ephemeral_tokens_time.tv_nsec) / 1e9;
+		ephemeral_tokens += elapsed * EPHEMERAL_TOKENS_PER_SEC;
+		if (ephemeral_tokens > EPHEMERAL_TOKENS)
+			ephemeral_tokens = EPHEMERAL_TOKENS;
 	}
-	input_tokens_time = now;
-	if (input_tokens < 1)
+	ephemeral_tokens_time = now;
+	if (ephemeral_tokens < 1)
 		return false;
-	input_tokens--;
+	ephemeral_tokens--;
 	return true;
 }
 
 /*
- * The guest may create, destroy and open the input devices under its
- * prefix, which are always ephemeral virtio-input devices with an event
- * and a status queue.
+ * The guest may create, destroy and open the ephemeral devices under its
+ * prefixes, each with its kind's device type, number of queues and device
+ * features.
  */
-static int handle_input_request(const struct broker_request *req,
-				const uint8_t *config, size_t len, int *fd)
+static int handle_ephemeral_request(const struct broker_request *req,
+				    const uint8_t *config, size_t len, int *fd)
 {
-	int n = input_index(req->name), err;
+	struct ephemeral_kind *kind;
+	int n = ephemeral_index(req->name, &kind), err;
 
 	switch (req->op) {
 	case BROKER_CREATE:
-		if (req->device_id != VIRTIO_ID_INPUT)
+		if (req->device_id != kind->device_id)
 			return -EPERM;
 		if (req->api_version != BROKER_API_VERSION_2 ||
 		    req->flags != VDUSE_DEV_F_EPHEMERAL ||
 		    len != sizeof(*req) + req->config_size ||
-		    req->vq_num != 2 ||
-		    req->vq_align != (uint32_t)sysconf(_SC_PAGESIZE))
+		    req->vq_num != kind->vq_num ||
+		    req->vq_align != (uint32_t)sysconf(_SC_PAGESIZE) ||
+		    (req->features & DEVICE_FEATURES & ~kind->device_features))
 			return -EINVAL;
-		err = vduse_create(req->name, VIRTIO_ID_INPUT,
+		err = vduse_create(req->name, kind->device_id,
 				   VDUSE_DEV_F_EPHEMERAL, req, config);
 		if (!err)
-			input_state[n] = INPUT_CREATED;
+			kind->state[n] = EPHEMERAL_CREATED;
 		return err;
 	case BROKER_DESTROY:
 		if (len != sizeof(*req))
 			return -EINVAL;
-		if (input_state[n] != INPUT_CREATED)
+		if (kind->state[n] != EPHEMERAL_CREATED)
 			return -EPERM;
 		err = vduse_destroy(req->name);
 		/* A device that VDUSE already removed is gone too. */
 		if (!err || err == -EINVAL)
-			input_state[n] = INPUT_NONE;
+			kind->state[n] = EPHEMERAL_NONE;
 		return err;
 	case BROKER_OPEN:
 		if (len != sizeof(*req))
 			return -EINVAL;
-		if (input_state[n] != INPUT_CREATED)
+		if (kind->state[n] != EPHEMERAL_CREATED)
 			return -EPERM;
 		err = vduse_open(req->name, fd);
 		if (!err)
-			input_state[n] = INPUT_OPENED;
+			kind->state[n] = EPHEMERAL_OPENED;
 		return err;
 	}
 	return -EINVAL;
@@ -2112,8 +2201,8 @@ static int handle_request(const struct broker_request *req,
 	if (len < sizeof(*req) || !memchr(req->name, '\0', sizeof(req->name)))
 		return -EINVAL;
 	e = find_export(req->name);
-	if (!e && is_input_name(req->name))
-		return handle_input_request(req, config, len, fd);
+	if (!e && is_ephemeral_name(req->name))
+		return handle_ephemeral_request(req, config, len, fd);
 	if (!e)
 		return -EPERM;
 
@@ -2202,16 +2291,16 @@ static bool serve_broker(int sock)
 
 	if ((size_t)n >= sizeof(m.req) &&
 	    memchr(m.req.name, '\0', sizeof(m.req.name)) &&
-	    !find_export(m.req.name) && is_input_name(m.req.name)) {
+	    !find_export(m.req.name) && is_ephemeral_name(m.req.name)) {
 		/* A creation that comes too soon fails, and others work. */
-		if (m.req.op == BROKER_CREATE && !take_input_token())
+		if (m.req.op == BROKER_CREATE && !take_ephemeral_token())
 			err = -EAGAIN;
 		else if ((size_t)n > sizeof(m))
 			err = -EINVAL;
 		else
 			err = handle_request(&m.req, m.config, n, &fd);
 	} else if (!nr_exports) {
-		/* A launcher with only input devices has nothing else to give. */
+		/* A launcher with only ephemeral devices has nothing else to give. */
 		err = -EPERM;
 	} else {
 		if (++broker_requests >
@@ -2255,7 +2344,7 @@ static void destroy_exports(void)
 {
 	struct timespec pause = { .tv_nsec = 10 * 1000 * 1000 };
 	char path[sizeof("/sys/bus/vdpa/devices/") + VDUSE_NAME_MAX];
-	int i, n, err;
+	int i, k, n, err;
 	off_t size;
 
 	for (i = 0; i < nr_exports; i++) {
@@ -2281,21 +2370,26 @@ static void destroy_exports(void)
 	}
 
 	/*
-	 * VDUSE removes an input device once the guest has closed it, and one
-	 * that the guest created and never opened when this launcher closes its
-	 * control device, which it holds until it exits. This removes the
+	 * VDUSE removes an ephemeral device once the guest has closed it, and
+	 * one that the guest created and never opened when this launcher closes
+	 * its control device, which it holds until it exits. This removes the
 	 * latter now.
 	 */
-	for (i = 0; input_prefix && i < INPUT_MAX_DEVICES; i++) {
-		if (input_state[i] != INPUT_CREATED) {
-			input_state[i] = INPUT_NONE;
-			continue;
+	for (k = 0; k < NR_EPHEMERAL_KINDS; k++) {
+		struct ephemeral_kind *kind = &ephemeral_kinds[k];
+
+		for (i = 0; kind->prefix && i < EPHEMERAL_MAX_DEVICES; i++) {
+			if (kind->state[i] != EPHEMERAL_CREATED) {
+				kind->state[i] = EPHEMERAL_NONE;
+				continue;
+			}
+			kind->state[i] = EPHEMERAL_NONE;
+			snprintf(path, sizeof(path), "%s.%s%d", kind->prefix,
+				 kind->infix, i);
+			if (!vduse_destroy(path))
+				warn("destroyed the %s device %s, which the guest left behind",
+				     kind->type, path);
 		}
-		input_state[i] = INPUT_NONE;
-		snprintf(path, sizeof(path), "%s.%d", input_prefix, i);
-		if (!vduse_destroy(path))
-			warn("destroyed the input device %s, which the guest left behind",
-			     path);
 	}
 }
 
@@ -2737,7 +2831,7 @@ int main(int argc, char **argv)
 			die("the in-flight log %s is not on a tmpfs",
 			    exports[i].log_path);
 	}
-	if (nr_exports || input_prefix)
+	if (nr_exports || have_ephemeral())
 		open_vduse_control();
 
 	/*

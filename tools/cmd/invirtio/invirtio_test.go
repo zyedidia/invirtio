@@ -142,8 +142,8 @@ func TestGuestArgsInput(t *testing.T) {
 	dev := &record.Device{Address: "0000:01:00.3", Type: "input"}
 	got := strings.Join(guestArgs("input-01-00-3", dev, ""), " ")
 	want := "-u invirtio -b -d 0000:01:00.3,d0 -i /usr/lib/invirtio/initramfs-input.cpio " +
-		"-s /run/invirtio/input-01-00-3.mconsole -t 30 -e input,input-01-00-3 -l 1024 " +
-		"/usr/lib/invirtio/linux-input mem=128M"
+		"-s /run/invirtio/input-01-00-3.mconsole -t 30 -e input,input-01-00-3 " +
+		"-e storage,input-01-00-3 -l 1024 /usr/lib/invirtio/linux-input mem=128M"
 	if got != want {
 		t.Errorf("guestArgs =\n%s\nwant\n%s", got, want)
 	}

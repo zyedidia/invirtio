@@ -67,7 +67,7 @@ func modules(typ string) []string {
 	case "gpu":
 		mods = append(mods, "virtio_gpu")
 	case "input":
-		mods = append(mods, "virtio_input")
+		mods = append(mods, "virtio_input", "virtio_blk")
 	}
 	return mods
 }
@@ -94,10 +94,11 @@ func guestArgs(name string, dev *record.Device, cgroup string) []string {
 		"-s", record.MconsolePath(name), "-t", "30",
 	}
 	// The guest of a USB controller creates an ephemeral virtio-input
-	// device, <name>.<n>, for each input device behind the controller, with
-	// no in-flight log, and the launcher gives it vduse_input.prefix.
+	// device, <name>.<n>, for each input device behind the controller, and
+	// an ephemeral virtio-blk device, <name>.disk<n>, for each disk, with
+	// no in-flight log, and the launcher gives it the prefixes.
 	if dev.Type == "input" {
-		args = append(args, "-e", "input,"+name)
+		args = append(args, "-e", "input,"+name, "-e", "storage,"+name)
 	} else {
 		args = append(args, "-e", fmt.Sprintf("%s,%s,log=%s", dev.Type, name, logPath(name)))
 	}
@@ -515,15 +516,16 @@ func startAttacher(name string, dev *record.Device, launcherGone *atomic.Bool) *
 // are 8 bytes each.
 const inputBounceSize = 1 << 20
 
-// attachInputs attaches the input devices <name>.<n> that the guest of a USB
-// controller creates, as they appear, until it is stopped. A device's type
-// and whether it is ephemeral come from VDUSE, not from its name, which the
-// guest chooses. The service is ready once the guest exports a device for
-// each ID in want. After attachTimeout, it is ready with a warning if any
-// exported device has become a host input device, since a guest that lacks
-// a host driver's changes to a device's ID still drives the others, and
-// fails otherwise. A device that refuses the add, since its guest has not
-// set up its queues, is tried again less often each time.
+// attachInputs attaches the input devices <name>.<n> and the disks
+// <name>.disk<n> that the guest of a USB controller creates, as they appear,
+// until it is stopped. A device's type and whether it is ephemeral come from
+// VDUSE, not from its name, which the guest chooses. The service is ready
+// once the guest exports a device for each ID in want. After attachTimeout,
+// it is ready with a warning if any exported device has become a host input
+// device, since a guest that lacks a host driver's changes to a device's ID
+// still drives the others, and fails otherwise. A device that refuses the
+// add, since its guest has not set up its queues, is tried again less often
+// each time.
 func (a *attacher) attachInputs(name string, want []string, launcherGone *atomic.Bool) {
 	defer close(a.done)
 	a.mu.Lock()
@@ -550,7 +552,8 @@ func (a *attacher) attachInputs(name string, want []string, launcherGone *atomic
 			n := filepath.Base(p)
 			id, _ := sysfs.Read(filepath.Join(p, "device_id"))
 			eph, _ := sysfs.Read(filepath.Join(p, "ephemeral"))
-			if id != "18" || eph != "1" {
+			disk := id == "2"
+			if (id != "18" && !disk) || eph != "1" {
 				continue
 			}
 			if !vdpa.Attached(n) {
@@ -558,8 +561,10 @@ func (a *attacher) attachInputs(name string, want []string, launcherGone *atomic
 					continue
 				}
 				// VDUSE takes the setting only before the device is on the
-				// bus.
-				sysfs.Write(filepath.Join(p, "bounce_size"), strconv.Itoa(inputBounceSize))
+				// bus. A disk keeps VDUSE's default bounce region.
+				if !disk {
+					sysfs.Write(filepath.Join(p, "bounce_size"), strconv.Itoa(inputBounceSize))
+				}
 				if vdpa.Add(n) != nil {
 					failures[n]++
 					retry[n] = time.Now().Add(100 * time.Millisecond << min(failures[n], 6))
@@ -574,7 +579,11 @@ func (a *attacher) attachInputs(name string, want []string, launcherGone *atomic
 			}
 			if !announced[n] {
 				announced[n] = true
-				logf("%s is on the vDPA bus, host input device %s", n, inputName(n, true))
+				if disk {
+					logf("%s is on the vDPA bus, host disk %s", n, diskName(n, true))
+				} else {
+					logf("%s is on the vDPA bus, host input device %s", n, inputName(n, true))
+				}
 			}
 		}
 		for n := range announced {
@@ -632,6 +641,31 @@ func missingInputs(name string, want []string) ([]string, int) {
 		}
 	}
 	return missing, len(nodes)
+}
+
+// diskName returns the host disk that virtio_blk made for a VDUSE device,
+// with its size and whether it is read-only, or "none". With wait, it gives
+// virtio_blk a moment to probe.
+func diskName(vduse string, wait bool) string {
+	for i := 0; ; i++ {
+		disks, _ := filepath.Glob(filepath.Join("/sys/bus/vdpa/devices", vduse, "virtio*/block/*"))
+		for _, d := range disks {
+			sectors, err := sysfs.Read(filepath.Join(d, "size"))
+			if err != nil {
+				continue
+			}
+			n, _ := strconv.ParseInt(sectors, 10, 64)
+			desc := fmt.Sprintf("/dev/%s (%s", filepath.Base(d), formatSize(n*512))
+			if ro, _ := sysfs.Read(filepath.Join(d, "ro")); ro == "1" {
+				desc += ", read-only"
+			}
+			return desc + ")"
+		}
+		if !wait || i == 10 {
+			return "none"
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 // inputName returns the name of the host input device that virtio_input made

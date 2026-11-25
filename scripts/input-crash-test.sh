@@ -221,7 +221,7 @@ if [ "$PHASE" = B ] || [ "$PHASE" = E ]; then
     # reboot the host.
     echo 0 > /proc/sys/kernel/sysrq
     mkdir -p /run/udev/rules.d
-    sed "s/ATTR{device_id}==\"18\"/KERNEL==\"$PREFIX.*\", ATTR{device_id}==\"18\"/" \
+    sed "s/ATTR{device_id}==/KERNEL==\"$PREFIX.*\", ATTR{device_id}==/" \
         "$ROOT/configs/udev/90-invirtio-input.rules" > /run/udev/rules.d/90-invirtio-crashtest.rules
     udevadm control --reload
     modprobe -a vduse vdpa virtio_vdpa virtio_input

@@ -111,16 +111,19 @@ The host's `vfio-pci` holds each device for its guest, the guest runs the
 device's own driver, and the host uses the interface that the VDUSE device
 gives it.
 
-## USB keyboards and mice
+## USB keyboards, mice and disks
 
 An input guest drives a whole xHCI controller and exports each USB input
 device behind it, such as a keyboard or a mouse, as a virtio-input device of
 its own. The host's unmodified `virtio_input` drives it, so evdev, libinput
 and the compositor see an ordinary input device, while the USB core, `usbhid`
-and the HID parsers run in the guest. Other USB devices on the controller,
-such as disks, sound cards and webcams, stop working on the host until the
-controller is disabled. Like the other guests, its initramfs holds busybox
-and the driver guest's init.
+and the HID parsers run in the guest. The guest also exports each USB disk,
+such as a USB stick, as a virtio-blk device, so the host sees a `/dev/vd*`
+disk while `usb-storage`, `uas`, SCSI and `sd` run in the guest. The host
+still parses the disk's partition table and file systems. Other USB devices
+on the controller, such as sound cards and webcams, stop working on the host
+until the controller is disabled. Like the other guests, its initramfs holds
+busybox and the driver guest's init.
 
 ```
 scripts/invirtio-build-guest.sh -t input
@@ -130,17 +133,18 @@ sudo invirtio enable 01:00.3
 invirtio status input-01-00-3
 ```
 
-The guest creates `input-01-00-3.<n>` for each input device as it appears,
-the service attaches it, and VDUSE removes it when the device is unplugged
-or the guest exits. `enable` waits until an input device with the vendor and
-product ID of each one that the host drove on the controller is back on the
-host, for up to two minutes, after which the service still runs if the guest
-exported any input device, and refuses a controller that has every keyboard
-of the host unless it is given `-force`. Keep another way into the host,
-such as a second keyboard or SSH, since a guest that fails keeps the
-controller's keyboards until the device is disabled or the host reboots. The
-host's own USB drivers have the controller at boot, so its keyboard can type
-a disk's passphrase.
+The guest creates `input-01-00-3.<n>` for each input device and
+`input-01-00-3.disk<n>` for each disk as it appears, the service attaches
+it, and VDUSE removes it when the device is unplugged or the guest exits.
+`enable` waits until an input device with the vendor and product ID of each
+one that the host drove on the controller is back on the host, for up to two
+minutes, after which the service still runs if the guest exported any input
+device, and refuses a controller that has every keyboard of the host unless
+it is given `-force`. Keep another way into the host, such as a second
+keyboard or SSH, since a guest that fails keeps the controller's keyboards
+until the device is disabled or the host reboots. The host's own USB drivers
+have the controller at boot, so its keyboard can type a disk's passphrase.
+`enable` refuses a controller with a mounted disk or active swap behind it.
 
 vfio-pci keeps the controller in D0 while its guest runs, instead of putting
 it in D3hot while it is idle. The MS-A2's 1022:15b7 controller, which has
@@ -151,16 +155,23 @@ driver resets the controller's state when it starts.
 The host treats an exported keyboard like any other, so a compromised guest
 can type into the host's session, including SysRq, console switches and the
 power, sleep and lid keys that logind acts on, as a malicious USB keyboard
-could without InvirtIO. What the guest contains is the
-USB and HID code that parses what the devices send. A compromised guest of
-the 1022:15b7 may also be able to reset the host by putting the controller in
-D3hot and back through vfio-pci, and a suspend of the host while the guest
-runs does the same transition. It can also slow the host's vDPA management,
-by answering the probe of each device it creates as slowly as VDUSE allows,
-about 5 seconds, while every VDUSE device's attach and removal waits.
+could without InvirtIO. What the guest contains is the USB, HID and storage
+code that parses what the devices send. A compromised guest of the 1022:15b7
+may also be able to reset the host by putting the controller in D3hot and
+back through vfio-pci, and a suspend of the host while the guest runs does
+the same transition. It can also slow the host's vDPA management, by
+answering the probe of each device it creates as slowly as VDUSE allows,
+about 5 seconds, while every VDUSE device's attach and removal waits. A
+compromised guest can also serve a disk whose contents attack the host's
+file system drivers, read and change what the host writes to an unencrypted
+disk, and stall the host's I/O to a disk until the guest exits, including
+the partition scan of a new disk, which holds the host's vDPA management
+meanwhile. Once the guest exits, the host fails the disk's requests within
+the 30 second request timeout, or at once when the disk is removed.
 
-`invirtio-test test-input` tests the backend without a controller, with the
-`input-test` guest.
+`invirtio-test test-input` tests the input backend without a controller,
+with the `input-test` guest, and `invirtio-test test-storage` the storage
+backend, with the `storage-test` guest.
 
 ## GPUs
 
