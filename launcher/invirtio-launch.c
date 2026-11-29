@@ -119,16 +119,20 @@ static int nr_exports;
 #ifndef VIRTIO_ID_INPUT
 #define VIRTIO_ID_INPUT 18
 #endif
+#ifndef VIRTIO_ID_FS
+#define VIRTIO_ID_FS 26
+#endif
 
 /*
- * The kinds of ephemeral device that the guest may create at runtime under
- * a prefix that -e <type>,<prefix> gives: virtio-input devices named
- * <prefix>.<n> and virtio-blk devices named <prefix>.disk<n>, for n below
- * EPHEMERAL_MAX_DEVICES. The guest creates them as its devices appear, so
- * their requests draw on a bucket of tokens that refills over time instead
- * of on the run's budget. A device may offer only the device features in
- * device_features, which for a disk leave out the virtio-blk features with
- * the most configuration for the host driver to parse.
+ * The kinds of ephemeral device that the guest may create at runtime under a
+ * prefix that -e <type>,<prefix> gives: virtio-input devices named
+ * <prefix>.<n>, virtio-blk devices named <prefix>.disk<n> and virtio-fs
+ * devices named <prefix>.fs<n>, for n below EPHEMERAL_MAX_DEVICES. The guest
+ * creates them as its devices appear, so their requests draw on a bucket of
+ * tokens that refills over time instead of on the run's budget. A device may
+ * offer only the device features in device_features, which for a disk leave
+ * out the virtio-blk features with the most configuration for the host driver
+ * to parse.
  */
 #define EPHEMERAL_MAX_DEVICES 16
 #define EPHEMERAL_TOKENS 64
@@ -168,6 +172,11 @@ static struct ephemeral_kind ephemeral_kinds[] = {
 		.infix = "disk", .device_id = VIRTIO_ID_BLOCK, .vq_num = 1,
 		.device_features = BLK_FEATURE_SEG_MAX | BLK_FEATURE_RO |
 				   BLK_FEATURE_BLK_SIZE | BLK_FEATURE_FLUSH,
+	},
+	/* A high-priority queue and one request queue, with no notifications. */
+	{
+		.type = "fs", .param = "vduse_storage.fs_prefix",
+		.infix = "fs", .device_id = VIRTIO_ID_FS, .vq_num = 2,
 	},
 };
 #define NR_EPHEMERAL_KINDS \
@@ -241,6 +250,11 @@ static void usage(void)
 "                <prefix>.disk<n>, as the guest's disks come and go, with\n"
 "                vduse_storage.prefix. At most one storage prefix can be\n"
 "                given\n"
+"  -e fs,<prefix>\n"
+"                the same for ephemeral virtio-fs devices named\n"
+"                <prefix>.fs<n>, for the file systems on the guest's disks,\n"
+"                with vduse_storage.fs_prefix. At most one fs prefix can be\n"
+"                given, and not with a storage prefix\n"
 "  -i <file>     the initramfs, passed as initrd=fd:<n>\n"
 "  -l <MiB>      the guest's RLIMIT_MEMLOCK, which bounds the DMA memory that\n"
 "                each of its processes pins (default 256)\n"
@@ -868,6 +882,18 @@ static void parse_user(const char *s)
 }
 
 static bool splits_args(const char *s);
+
+/* The prefix that -e gives for a kind of ephemeral device, or NULL. */
+static const char *ephemeral_kind_prefix(const char *type)
+{
+	int k;
+
+	for (k = 0; k < NR_EPHEMERAL_KINDS; k++) {
+		if (!strcmp(ephemeral_kinds[k].type, type))
+			return ephemeral_kinds[k].prefix;
+	}
+	return NULL;
+}
 
 /* Whether -e gives any ephemeral devices. */
 static bool have_ephemeral(void)
@@ -2139,6 +2165,24 @@ static bool take_ephemeral_token(void)
 	return true;
 }
 
+/* The tag that starts a virtio-fs configuration, which holds 36 bytes. */
+#define FS_TAG_SIZE 36
+
+static bool fs_tag_is_name(const uint8_t *config, size_t size,
+			   const char *name)
+{
+	size_t len = strlen(name), i;
+
+	if (size < FS_TAG_SIZE || len > FS_TAG_SIZE ||
+	    memcmp(config, name, len))
+		return false;
+	for (i = len; i < FS_TAG_SIZE; i++) {
+		if (config[i])
+			return false;
+	}
+	return true;
+}
+
 /*
  * The guest may create, destroy and open the ephemeral devices under its
  * prefixes, each with its kind's device type, number of queues and device
@@ -2160,6 +2204,14 @@ static int handle_ephemeral_request(const struct broker_request *req,
 		    req->vq_num != kind->vq_num ||
 		    req->vq_align != (uint32_t)sysconf(_SC_PAGESIZE) ||
 		    (req->features & DEVICE_FEATURES & ~kind->device_features))
+			return -EINVAL;
+		/*
+		 * The host mounts a file system by its tag, which must be its
+		 * name, padded with NULs, so that a guest cannot take another
+		 * one's. VDUSE keeps the guest from changing it later.
+		 */
+		if (kind->device_id == VIRTIO_ID_FS &&
+		    !fs_tag_is_name(config, req->config_size, req->name))
 			return -EINVAL;
 		err = vduse_create(req->name, kind->device_id,
 				   VDUSE_DEV_F_EPHEMERAL, req, config);
@@ -2821,6 +2873,9 @@ int main(int argc, char **argv)
 		die("must run as root");
 
 	parse_user(user);
+	/* The guest exports a disk or its file systems, never both. */
+	if (ephemeral_kind_prefix("storage") && ephemeral_kind_prefix("fs"))
+		die("-e storage and -e fs exclude each other");
 	check_device_args(argc - optind, argv + optind);
 	for (i = 0; i < nr_exports; i++) {
 		ret = on_tmpfs(exports[i].log_path);

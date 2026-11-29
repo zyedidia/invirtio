@@ -58,6 +58,19 @@ type Device struct {
 	// drove on a USB controller when it was enabled. Its service is ready
 	// once the guest exports each of them to the host.
 	Inputs []string `json:"inputs,omitempty"`
+	// Storage is how the guest of a USB controller exports its disks: fs
+	// for their file systems as virtio-fs devices, blk for the disks as
+	// virtio-blk devices. Empty means fs.
+	Storage string `json:"storage,omitempty"`
+}
+
+// StorageMode returns how the guest of a USB controller exports its disks,
+// fs or blk.
+func (d *Device) StorageMode() string {
+	if d.Storage == "" {
+		return "fs"
+	}
+	return d.Storage
 }
 
 var defaultMemory = map[string]string{
@@ -171,6 +184,9 @@ func Load(name string) (*Device, error) {
 	}
 	if !pci.ValidAddress(d.Address) {
 		return nil, fmt.Errorf("%s: the invalid address %q", Path(name), d.Address)
+	}
+	if d.Storage != "" && d.Storage != "fs" && d.Storage != "blk" {
+		return nil, fmt.Errorf("%s: the unknown storage %q", Path(name), d.Storage)
 	}
 	return d, nil
 }

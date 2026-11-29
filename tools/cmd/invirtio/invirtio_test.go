@@ -143,9 +143,14 @@ func TestGuestArgsInput(t *testing.T) {
 	got := strings.Join(guestArgs("input-01-00-3", dev, ""), " ")
 	want := "-u invirtio -b -d 0000:01:00.3,d0 -i /usr/lib/invirtio/initramfs-input.cpio " +
 		"-s /run/invirtio/input-01-00-3.mconsole -t 30 -e input,input-01-00-3 " +
-		"-e storage,input-01-00-3 -l 1024 /usr/lib/invirtio/linux-input mem=128M"
+		"-e fs,input-01-00-3 -l 1024 /usr/lib/invirtio/linux-input mem=128M"
 	if got != want {
 		t.Errorf("guestArgs =\n%s\nwant\n%s", got, want)
+	}
+	dev = &record.Device{Address: "0000:01:00.3", Type: "input", Storage: "blk"}
+	got = strings.Join(guestArgs("input-01-00-3", dev, ""), " ")
+	if !strings.Contains(got, "-e storage,input-01-00-3 ") || strings.Contains(got, "-e fs,") {
+		t.Errorf("guestArgs = %s, want -e storage,input-01-00-3 and no -e fs", got)
 	}
 	dev = &record.Device{Address: "0000:01:00.4", Type: "input", NoReset: true}
 	got = strings.Join(guestArgs("input-01-00-4", dev, ""), " ")

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -50,9 +51,14 @@ type storageSuite struct {
 	guestDir string
 	mc       string
 	cycles   int
-	guest    *harness.Guest
-	rw, ro   *hostDisk
-	data     [sha256.Size]byte
+	// The kind is the launcher's export: storage for disks or fs for file
+	// systems.
+	kind   string
+	guest  *harness.Guest
+	rwFS   *hostFS
+	roFS   *hostFS
+	rw, ro *hostDisk
+	data   [sha256.Size]byte
 }
 
 func cmdTestStorage(args []string) error {
@@ -75,20 +81,42 @@ through the host's disks:
   death     after the guest stops and is killed, the host fails a read that
             the guest holds, and every disk disappears from the host
 
+With -mode fs, the guest runs with -e fs,`+storagePrefix+` instead, both disks
+hold a FAT file system, and the backend exports each file system as an
+ephemeral virtio-fs device. The test mounts each with mount -t virtiofs -o
+nosuid,nodev and checks:
+
+  data      a file that the host writes and syncs reads back after a new
+            mount, and directories, renames and removals work
+  readonly  the read-only file system lists and refuses to be written
+  hotplug   file systems that the guest replugs disappear from the host and
+            come back with their files, -cycles times
+  death     after the guest stops and is killed, the host fails a lookup
+            that the guest holds, every file system disappears from the
+            host, and the mounts can be unmounted
+
 Build the guest with scripts/invirtio-build-guest.sh -t storage-test. Run as
 root on the linux-host kernel, with a vduse module that allows ephemeral
-virtio-blk devices.`)
+virtio-blk and virtio-fs devices, and for -mode fs the linux-host virtiofs.`)
 	guest := fs.String("guest", filepath.Join(root, "linux-uml/build-storage-test"), "the build directory of the guest")
 	out := fs.String("out", filepath.Join(root, "build/test-storage"), "the output directory")
 	cycles := fs.Int("cycles", 10, "the number of hotplug cycles")
+	mode := fs.String("mode", "blk", "blk to export the disks, or fs to export their file systems")
 	fs.Parse(args)
+	if *mode != "blk" && *mode != "fs" {
+		fs.Usage()
+		os.Exit(2)
+	}
 	if fs.NArg() != 0 {
 		fs.Usage()
 		os.Exit(2)
 	}
 	requireRoot()
 
-	s := &storageSuite{guestDir: *guest, cycles: *cycles}
+	s := &storageSuite{guestDir: *guest, cycles: *cycles, kind: "storage"}
+	if *mode == "fs" {
+		s.kind = "fs"
+	}
 	var err error
 	if s.out, err = filepath.Abs(*out); err != nil {
 		return err
@@ -96,20 +124,42 @@ virtio-blk devices.`)
 	if err := os.MkdirAll(s.out, 0755); err != nil {
 		return err
 	}
-	if err := harness.Modprobe("vduse", "virtio_vdpa", "virtio_blk"); err != nil {
+	driver := "virtio_blk"
+	if s.kind == "fs" {
+		driver = "virtiofs"
+	}
+	if err := harness.Modprobe("vduse", "virtio_vdpa", driver); err != nil {
 		return err
 	}
 	mark := harness.KernelMark()
 
-	if !s.start() {
-		return s.Report()
+	if s.kind == "fs" {
+		// The built-in virtiofs of a Debian kernel waits forever for a
+		// dead guest, which the death test makes.
+		out := harness.Run("modprobe", "--show-depends", "virtiofs").Output()
+		if !strings.Contains(out, "virtiofs.ko") {
+			return errors.New("the host's virtiofs is built in, not the linux-host module that -mode fs needs")
+		}
+		defer s.unmountAll()
+		if !s.start() {
+			return s.Report()
+		}
+		s.testFSData()
+		s.testFSReadOnly()
+		s.testFSHotplug()
+		s.checkCounters()
+		s.testFSDeath()
+	} else {
+		if !s.start() {
+			return s.Report()
+		}
+		s.testIdentity()
+		s.testData()
+		s.testReadOnly()
+		s.testHotplug()
+		s.checkCounters()
+		s.testDeath()
 	}
-	s.testIdentity()
-	s.testData()
-	s.testReadOnly()
-	s.testHotplug()
-	s.checkCounters()
-	s.testDeath()
 
 	warns := harness.Warnings(harness.KernelLogSince(mark))
 	s.Check(len(warns) == 0, "the host logs no warnings: %s", strings.Join(warns, "; "))
@@ -123,7 +173,7 @@ func (s *storageSuite) start() bool {
 		filepath.Join(harness.RepoRoot(), "build/invirtio-launch"),
 		"-u", "nobody", "-t", "20", "-s", s.mc,
 		"-i", filepath.Join(s.guestDir, "initramfs/initramfs.cpio"),
-		"-e", "storage," + storagePrefix,
+		"-e", s.kind + "," + storagePrefix,
 		filepath.Join(s.guestDir, "linux"), "mem=256M",
 	}
 	g, err := harness.StartGuest(filepath.Join(s.out, "guest.log"), argv...)
@@ -134,6 +184,9 @@ func (s *storageSuite) start() bool {
 	if !s.Check(g.WaitFor("storage-guest-test: ready", 60*time.Second), "the guest's test script starts") {
 		g.Kill()
 		return false
+	}
+	if s.kind == "fs" {
+		return s.mountAll(20 * time.Second)
 	}
 	return s.attachAll(20 * time.Second)
 }

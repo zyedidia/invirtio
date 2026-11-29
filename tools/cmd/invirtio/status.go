@@ -91,6 +91,9 @@ func showDevice(name string, dev *record.Device, level int) {
 	if dev.IRQCPUs != "" {
 		settings += ", interrupts on CPUs " + dev.IRQCPUs
 	}
+	if dev.Type == "input" {
+		settings += ", storage=" + dev.StorageMode()
+	}
 	row("guest", settings)
 	if len(dev.Options) > 0 {
 		row("backend options", strings.Join(dev.Options, ","))
@@ -198,27 +201,55 @@ func showVDUSE(name, active string, row func(label, value string)) {
 	}
 }
 
-// showInputs shows the input devices and the disks that the guest of a USB
-// controller exports, each with the host device that virtio_input or
-// virtio_blk made for it.
+// showInputs shows the input devices, and the disks or file systems, that
+// the guest of a USB controller exports, each with the host device that
+// virtio_input or virtio_blk made for it, or where the host mounted it.
 func showInputs(name string, row func(label, value string)) {
 	paths, _ := filepath.Glob(filepath.Join("/sys/class/vduse", name+".*"))
 	if len(paths) == 0 {
-		row("input devices", "none, and no disks")
+		row("input devices", "none, and no disks or file systems")
 		return
 	}
 	for _, p := range paths {
 		n := filepath.Base(p)
 		id, _ := sysfs.Read(filepath.Join(p, "device_id"))
 		label, state := "input device", "not on the vDPA bus"
-		if id == "2" {
+		switch id {
+		case "2":
 			label = "disk"
+		case "26":
+			label = "file system"
 		}
-		if vdpa.Attached(n) && id == "2" {
+		switch {
+		case !vdpa.Attached(n):
+		case id == "2":
 			state = diskName(n, false)
-		} else if vdpa.Attached(n) {
+		case id == "26":
+			if mounts := virtiofsMounts(n); len(mounts) > 0 {
+				state = "this tag is mounted at " + strings.Join(mounts, ", ")
+			} else {
+				state = "not mounted, mount -t virtiofs -o nosuid,nodev " + n + " <dir> mounts it"
+			}
+		default:
 			state = inputName(n, false)
 		}
 		row(label, n+": "+state)
 	}
+}
+
+// virtiofsMounts returns where the host mounted the virtio-fs file system
+// with a tag, as /proc/mounts shows the mount points.
+func virtiofsMounts(tag string) []string {
+	data, err := os.ReadFile("/proc/mounts")
+	if err != nil {
+		return nil
+	}
+	var mounts []string
+	for _, line := range strings.Split(string(data), "\n") {
+		f := strings.Fields(line)
+		if len(f) >= 3 && f[2] == "virtiofs" && f[0] == tag {
+			mounts = append(mounts, printable(f[1]))
+		}
+	}
+	return mounts
 }

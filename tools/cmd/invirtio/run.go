@@ -58,16 +58,21 @@ func cmdRun(args []string) error {
 	return supervise(name, dev)
 }
 
-// modules returns the host modules that a device of the type needs.
-func modules(typ string) []string {
+// modules returns the host modules that a device needs.
+func modules(dev *record.Device) []string {
 	mods := []string{"vfio-pci", "vduse", "vdpa", "virtio_vdpa"}
-	switch typ {
+	switch dev.Type {
 	case "wlan":
 		mods = append(mods, "virtio_wlan")
 	case "gpu":
 		mods = append(mods, "virtio_gpu")
 	case "input":
-		mods = append(mods, "virtio_input", "virtio_blk")
+		mods = append(mods, "virtio_input")
+		if dev.StorageMode() == "fs" {
+			mods = append(mods, "virtiofs")
+		} else {
+			mods = append(mods, "virtio_blk")
+		}
 	}
 	return mods
 }
@@ -95,10 +100,13 @@ func guestArgs(name string, dev *record.Device, cgroup string) []string {
 	}
 	// The guest of a USB controller creates an ephemeral virtio-input
 	// device, <name>.<n>, for each input device behind the controller, and
-	// an ephemeral virtio-blk device, <name>.disk<n>, for each disk, with
+	// an ephemeral virtio-fs device, <name>.fs<n>, for each file system on
+	// its disks, or a virtio-blk device, <name>.disk<n>, for each disk, with
 	// no in-flight log, and the launcher gives it the prefixes.
-	if dev.Type == "input" {
+	if dev.Type == "input" && dev.StorageMode() == "blk" {
 		args = append(args, "-e", "input,"+name, "-e", "storage,"+name)
+	} else if dev.Type == "input" {
+		args = append(args, "-e", "input,"+name, "-e", "fs,"+name)
 	} else {
 		args = append(args, "-e", fmt.Sprintf("%s,%s,log=%s", dev.Type, name, logPath(name)))
 	}
@@ -134,7 +142,7 @@ func supervise(name string, dev *record.Device) error {
 	sigs := make(chan os.Signal, 2)
 	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
 
-	if err := command.Run("modprobe", append([]string{"-a"}, modules(dev.Type)...)...); err != nil {
+	if err := command.Run("modprobe", append([]string{"-a"}, modules(dev)...)...); err != nil {
 		return err
 	}
 	if err := record.MakeDirs(); err != nil {
@@ -516,16 +524,16 @@ func startAttacher(name string, dev *record.Device, launcherGone *atomic.Bool) *
 // are 8 bytes each.
 const inputBounceSize = 1 << 20
 
-// attachInputs attaches the input devices <name>.<n> and the disks
-// <name>.disk<n> that the guest of a USB controller creates, as they appear,
-// until it is stopped. A device's type and whether it is ephemeral come from
-// VDUSE, not from its name, which the guest chooses. The service is ready
-// once the guest exports a device for each ID in want. After attachTimeout,
-// it is ready with a warning if any exported device has become a host input
-// device, since a guest that lacks a host driver's changes to a device's ID
-// still drives the others, and fails otherwise. A device that refuses the
-// add, since its guest has not set up its queues, is tried again less often
-// each time.
+// attachInputs attaches the input devices <name>.<n>, and the disks
+// <name>.disk<n> or file systems <name>.fs<n>, that the guest of a USB
+// controller creates, as they appear, until it is stopped. A device's type
+// and whether it is ephemeral come from VDUSE, not from its name, which the
+// guest chooses. The service is ready once the guest exports a device for
+// each ID in want. After attachTimeout, it is ready with a warning if any
+// exported device has become a host input device, since a guest that lacks a
+// host driver's changes to a device's ID still drives the others, and fails
+// otherwise. A device that refuses the add, since its guest has not set up
+// its queues, is tried again less often each time.
 func (a *attacher) attachInputs(name string, want []string, launcherGone *atomic.Bool) {
 	defer close(a.done)
 	a.mu.Lock()
@@ -552,8 +560,8 @@ func (a *attacher) attachInputs(name string, want []string, launcherGone *atomic
 			n := filepath.Base(p)
 			id, _ := sysfs.Read(filepath.Join(p, "device_id"))
 			eph, _ := sysfs.Read(filepath.Join(p, "ephemeral"))
-			disk := id == "2"
-			if (id != "18" && !disk) || eph != "1" {
+			disk, fsdev := id == "2", id == "26"
+			if (id != "18" && !disk && !fsdev) || eph != "1" {
 				continue
 			}
 			if !vdpa.Attached(n) {
@@ -561,8 +569,9 @@ func (a *attacher) attachInputs(name string, want []string, launcherGone *atomic
 					continue
 				}
 				// VDUSE takes the setting only before the device is on the
-				// bus. A disk keeps VDUSE's default bounce region.
-				if !disk {
+				// bus. A disk or a file system keeps VDUSE's default bounce
+				// region.
+				if !disk && !fsdev {
 					sysfs.Write(filepath.Join(p, "bounce_size"), strconv.Itoa(inputBounceSize))
 				}
 				if vdpa.Add(n) != nil {
@@ -581,6 +590,8 @@ func (a *attacher) attachInputs(name string, want []string, launcherGone *atomic
 				announced[n] = true
 				if disk {
 					logf("%s is on the vDPA bus, host disk %s", n, diskName(n, true))
+				} else if fsdev {
+					logf("%s is on the vDPA bus, a file system that mount -t virtiofs -o nosuid,nodev %s <dir> mounts", n, n)
 				} else {
 					logf("%s is on the vDPA bus, host input device %s", n, inputName(n, true))
 				}

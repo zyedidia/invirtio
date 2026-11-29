@@ -36,18 +36,20 @@ func cmdEnable(args []string) error {
 	rom := fs.String("rom", "", "for a GPU, the expansion ROM image that its guest sees, such as the VBIOS of an APU")
 	mesa := fs.String("mesa", defaultMesaDir, "for a GPU, the Mesa prefix that graphical sessions take, which scripts/mesa-build.sh builds")
 	force := fs.Bool("force", false, "for a USB controller, enable it even if it has every keyboard of the host, which the check finds by the keys Q, A and Z")
+	storage := fs.String("storage", "fs", "for a USB controller, how its guest exports disks: fs for their file systems, which the guest mounts, as virtio-fs devices, or blk for the disks as virtio-blk devices")
 	dry := fs.Bool("n", false, "show the commands of each stage without running them")
 	yes := fs.Bool("y", false, "run each stage without waiting for Enter")
 	fs.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: invirtio enable [-n] [-y] [-name <name>] [-memory <size>] [-memory-max <size>]\n"+
 			"                       [-options <list>] [-args <args>] [-irq-cpus <cpus>] [-rom <file>]\n"+
-			"                       [-mesa <prefix>] [-force] <pci address>\n\n"+
+			"                       [-mesa <prefix>] [-force] [-storage fs|blk] <pci address>\n\n"+
 			"Run the device's driver in a guest until the device is disabled or the host\n"+
 			"reboots, and export the device to the host as a virtio device. The host's\n"+
 			"own driver lets go of it. A GPU's guest shows the host's display manager on\n"+
 			"the GPU's connectors. A USB controller's guest exports each keyboard, mouse\n"+
-			"or other input device behind it. Each stage shows its commands and waits\n"+
-			"for Enter before it runs them.")
+			"or other input device behind it, and the file systems or the disks of its\n"+
+			"USB disks. Each stage shows its commands and waits for Enter before it runs\n"+
+			"them.")
 		fs.PrintDefaults()
 	}
 	fs.Parse(args)
@@ -111,11 +113,26 @@ func cmdEnable(args []string) error {
 	if typ != "input" && *force {
 		return errors.New("-force is only for USB controllers")
 	}
+	storageSet := false
+	fs.Visit(func(f *flag.Flag) { storageSet = storageSet || f.Name == "storage" })
+	if typ != "input" && storageSet {
+		return errors.New("-storage is only for USB controllers")
+	}
+	if *storage != "fs" && *storage != "blk" {
+		return fmt.Errorf("-storage takes fs or blk, not %q", *storage)
+	}
 	if err := pci.CheckGroup(addr); err != nil {
 		return err
 	}
 	dev := &record.Device{Address: addr, Type: typ, Memory: *memory, IRQCPUs: *irqCPUs,
 		Args: strings.Fields(*guestArgs)}
+	if typ == "input" {
+		dev.Storage = *storage
+		if *storage == "fs" && !virtiofsModule() {
+			return errors.New("the host's virtiofs is built into the kernel, while file systems need the linux-host one, " +
+				"which fails the requests of a dead guest. Install a linux-host kernel as linux-host/README.md describes, or use -storage blk")
+		}
+	}
 	if *memory != "" {
 		if _, err := record.ParseSize(*memory); err != nil {
 			return err
@@ -150,6 +167,10 @@ func cmdEnable(args []string) error {
 	}
 	if *name == "" {
 		*name = defaultName(typ, addr)
+	}
+	// A file system's tag is <name>.fs<n>, in 36 bytes.
+	if dev.Storage == "fs" && len(*name) > 31 {
+		return fmt.Errorf("the name %q is longer than the 31 characters that -storage fs allows", *name)
 	}
 	if err := record.CheckName(*name); err != nil {
 		return err
@@ -226,11 +247,17 @@ func cmdEnable(args []string) error {
 			actions: []action{displayAction(true, *name)},
 		})
 	} else if typ == "input" {
+		disks := "each disk, " + *name + ".disk<n>. The host sees each disk as a /dev/vd* disk"
+		if dev.StorageMode() == "fs" {
+			disks = "each file system on its disks, " + *name + ".fs<n>.\n" +
+				"mount -t virtiofs -o nosuid,nodev " + *name + ".fs<n> <dir> mounts a file system on\n" +
+				"the host"
+		}
 		notes := "The transient service " + unit + " moves the controller to\n" +
-			"vfio-pci, starts the guest as the " + guestUser + " user, and attaches each\n" +
-			"input device that the guest creates, " + *name + ".<n>, and each disk,\n" +
-			*name + ".disk<n>, with vdpa dev add. It lasts until the device is disabled\n" +
-			"or the host reboots. Its log:\n" +
+			"vfio-pci, starts the guest as the " + guestUser + " user, and attaches with\n" +
+			"vdpa dev add each input device that the guest creates, " + *name + ".<n>, and\n" +
+			disks + ".\n" +
+			"It lasts until the device is disabled or the host reboots. Its log:\n" +
 			"journalctl -u " + unit + "\n\n" +
 			"USB devices on the controller other than input devices and disks, such as\n" +
 			"sound cards and webcams, stop working on the host until the controller is\n" +
@@ -389,10 +416,10 @@ func guestStages(name string, dev *record.Device) []stage {
 		"the guest."
 	if dev.Type == "input" {
 		stopNotes = "On stop, the service stops the guest, and VDUSE removes its input\n" +
-			"devices and disks from the host."
+			"devices and its disks or file systems from the host."
 		if uses := guestDiskUses(name); len(uses) > 0 {
-			stopNotes += " The guest's disks are in use, and lose what is not\n" +
-				"written yet: " + strings.Join(uses, ", ") + "."
+			stopNotes += " The guest's disks or file systems are in use, and\n" +
+				"lose what is not written yet: " + strings.Join(uses, ", ") + "."
 		}
 	}
 	return []stage{
@@ -691,11 +718,25 @@ func hostInputIDs(addr string) ([]string, int) {
 	return ids, n
 }
 
+// virtiofsModule reports whether the host's virtiofs is a module, as the
+// linux-host kernel builds it, rather than built in, as the Debian kernel
+// has it, which waits forever for a dead guest.
+func virtiofsModule() bool {
+	out, err := exec.Command("modprobe", "--show-depends", "virtiofs").Output()
+	return err == nil && strings.Contains(string(out), "virtiofs.ko")
+}
+
 // guestDiskUses returns the mounts and the swap on the host disks that the
 // guest of a USB controller exports, their partitions and the device-mapper
-// devices on them.
+// devices on them, and the mounts of the file systems that it exports.
 func guestDiskUses(name string) []string {
 	var uses []string
+	fsdevs, _ := filepath.Glob(filepath.Join("/sys/class/vduse", name+".fs*"))
+	for _, d := range fsdevs {
+		for _, m := range virtiofsMounts(filepath.Base(d)) {
+			uses = append(uses, "the tag "+filepath.Base(d)+" is mounted at "+m)
+		}
+	}
 	disks, _ := filepath.Glob(filepath.Join("/sys/bus/vdpa/devices", name+".disk*", "virtio*", "block", "*"))
 	for _, d := range disks {
 		out, _ := exec.Command("lsblk", "-nro", "PATH,MOUNTPOINT", "/dev/"+filepath.Base(d)).Output()

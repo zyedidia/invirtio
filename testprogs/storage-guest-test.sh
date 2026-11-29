@@ -3,9 +3,10 @@
 # the USB storage backend without a USB controller. A mass storage gadget on
 # dummy_hcd, set up through configfs, gives the guest a USB disk of 64 MiB,
 # which starts zeroed and is writable, and one of 16 MiB, which is read-only
-# and starts with the line "InvirtIO read-only disk". The backend exports
-# both. The command "replug <n>" on the console takes the gadget off the bus
-# and puts it back, and prints a line when it is done.
+# and starts with the line "InvirtIO read-only disk", or with file systems
+# exported, two such disks that each hold an empty FAT file system. The
+# backend exports both. The command "replug <n>" on the console takes the
+# gadget off the bus and puts it back, and prints a line when it is done.
 
 export PATH=/sbin:/usr/sbin:/bin:/usr/bin
 mount -t devtmpfs devtmpfs /dev
@@ -17,7 +18,13 @@ RW=/rw.img
 RO=/ro.img
 dd if=/dev/zero of=$RW bs=1M count=64 2>/dev/null
 dd if=/dev/zero of=$RO bs=1M count=16 2>/dev/null
-printf 'InvirtIO read-only disk\n' | dd of=$RO conv=notrunc 2>/dev/null
+# With file systems exported, both disks hold an empty FAT file system.
+if grep -q vduse_storage.fs_prefix /proc/cmdline; then
+	mkdosfs -n RWDISK $RW >/dev/null
+	mkdosfs -n RODISK $RO >/dev/null
+else
+	printf 'InvirtIO read-only disk\n' | dd of=$RO conv=notrunc 2>/dev/null
+fi
 
 G=/sys/kernel/config/usb_gadget/storage
 F=$G/functions/mass_storage.0
