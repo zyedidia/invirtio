@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -335,6 +336,30 @@ type Guest struct {
 	done  chan struct{}
 }
 
+// The running guests, which KillGuestsOnSignal kills.
+var (
+	liveMu sync.Mutex
+	live   = map[*Guest]bool{}
+)
+
+// KillGuestsOnSignal kills every running guest and exits on SIGINT, SIGTERM
+// or SIGHUP. A guest runs in a process group of its own, which a terminal's
+// signals do not reach, so it would outlive the test.
+func KillGuestsOnSignal() {
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	go func() {
+		sig := <-sigs
+		// The lock stays held, so that no guest starts before the exit.
+		liveMu.Lock()
+		for g := range live {
+			syscall.Kill(-g.Pid(), syscall.SIGKILL)
+		}
+		fmt.Printf("killed the guests after %v\n", sig)
+		os.Exit(1)
+	}()
+}
+
 // StartGuest starts a guest from argv, with its console appended to the
 // log file at path, and reads the log from where this run starts.
 func StartGuest(path string, argv ...string) (*Guest, error) {
@@ -359,14 +384,23 @@ func StartGuest(path string, argv ...string) (*Guest, error) {
 		logf.Close()
 		return nil, err
 	}
+	// A guest is in live as soon as it starts, so that a signal meanwhile
+	// kills it.
+	liveMu.Lock()
 	if err := cmd.Start(); err != nil {
+		liveMu.Unlock()
 		logf.Close()
 		return nil, err
 	}
 	g := &Guest{Path: path, cmd: cmd, stdin: stdin, logf: logf, start: st.Size(),
 		done: make(chan struct{})}
+	live[g] = true
+	liveMu.Unlock()
 	go func() {
 		cmd.Wait()
+		liveMu.Lock()
+		delete(live, g)
+		liveMu.Unlock()
 		close(g.done)
 	}()
 	return g, nil

@@ -128,6 +128,7 @@ devices.`)
 	}
 	requireRoot()
 
+	harness.KillGuestsOnSignal()
 	s := &inputSuite{guestDir: *guest, cycles: *cycles, bench: *bench}
 	var err error
 	if s.out, err = filepath.Abs(*out); err != nil {

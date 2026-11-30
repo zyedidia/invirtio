@@ -113,6 +113,7 @@ virtio-blk and virtio-fs devices, and for -mode fs the linux-host virtiofs.`)
 	}
 	requireRoot()
 
+	harness.KillGuestsOnSignal()
 	s := &storageSuite{guestDir: *guest, cycles: *cycles, kind: "storage"}
 	if *mode == "fs" {
 		s.kind = "fs"
