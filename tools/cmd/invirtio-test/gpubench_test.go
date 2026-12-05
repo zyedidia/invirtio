@@ -67,3 +67,12 @@ func TestGPUFaults(t *testing.T) {
 		t.Errorf("gpuFaults = %q", got)
 	}
 }
+
+func TestShmemHugePolicy(t *testing.T) {
+	if p := shmemHugePolicy("always within_size [advise] never deny force"); p != "advise" {
+		t.Errorf("shmemHugePolicy = %q", p)
+	}
+	if p := meminfoField("MemTotal:       30000000 kB\nShmemHugePages:  2048 kB\n", "ShmemHugePages"); p != "2048 kB" {
+		t.Errorf("meminfoField = %q", p)
+	}
+}

@@ -44,6 +44,9 @@ const (
 	gpuFbdevParam = "/sys/module/drm_kms_helper/parameters/fbdev_emulation"
 	// The directory that the firmware loader searches before /lib/firmware.
 	gpuFirmwareParam = "/sys/module/firmware_class/parameters/path"
+	// The host's policy for huge pages of shared memory, which decides
+	// whether UML's request for huge pages of its memory file is granted.
+	gpuShmemHuge = "/sys/kernel/mm/transparent_hugepage/shmem_enabled"
 )
 
 var gpuBenchTargets = []string{"native", "invirtio", "hardened"}
@@ -291,6 +294,9 @@ Jobs:`+gpuBenchJobList())
 	}
 	s.results.Env = s.env(targets)
 	s.results.Targets = targets
+	if p := s.results.Env["shmem_enabled"]; p == "never" || p == "deny" {
+		fmt.Printf("warning: %s is %s, so guests run on 4K pages, which slows GPU access to guest memory\n", gpuShmemHuge, p)
+	}
 
 	for round := 1; round <= opts.Rounds; round++ {
 		for _, name := range bench.Order(targets, round) {
@@ -411,6 +417,7 @@ func (s *gpuBenchSuite) env(targets []string) map[string]string {
 	env["rom"] = s.rom
 	env["mesa"] = s.mesa
 	env["firmware_path"] = harness.Read(gpuFirmwareParam)
+	env["shmem_enabled"] = shmemHugePolicy(harness.Read(gpuShmemHuge))
 	src := filepath.Join(harness.RepoRoot(), "build/mesa-src")
 	env["mesa_commit"] = strings.TrimSpace(harness.Run("git", "-C", src, "log", "-1", "--format=%h %s").Stdout)
 	env["packages"] = strings.TrimSpace(harness.Run("dpkg-query", "-W", "vkmark", "glmark2-drm").Stdout)
@@ -436,6 +443,27 @@ func (s *gpuBenchSuite) env(targets []string) map[string]string {
 		}
 	}
 	return env
+}
+
+// shmemHugePolicy returns the selected policy of a transparent_hugepage
+// setting, which shows its choices with the selected one in brackets.
+func shmemHugePolicy(setting string) string {
+	if _, rest, ok := strings.Cut(setting, "["); ok {
+		if policy, _, ok := strings.Cut(rest, "]"); ok {
+			return policy
+		}
+	}
+	return setting
+}
+
+// meminfoField returns the value of a field of /proc/meminfo, or "".
+func meminfoField(meminfo, field string) string {
+	for _, line := range strings.Split(meminfo, "\n") {
+		if name, value, ok := strings.Cut(line, ":"); ok && name == field {
+			return strings.TrimSpace(value)
+		}
+	}
+	return ""
 }
 
 // returnToHost binds the GPU to amdgpu again, unless a guest left it
@@ -677,6 +705,7 @@ func (s *gpuBenchSuite) runGuest(in *bench.Instance, build string) (err error) {
 		return err
 	}
 	in.Counters = gpuGuestState(g, start)
+	in.Info["shmem_huge_pages"] = meminfoField(harness.Read("/proc/meminfo"), "ShmemHugePages")
 	if n := in.Counters["invalid_commands"]; n != 0 {
 		return fmt.Errorf("the guest refused %d commands", n)
 	}
