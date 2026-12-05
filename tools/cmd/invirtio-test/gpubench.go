@@ -104,6 +104,7 @@ type gpuBenchSuite struct {
 	dpm    string
 	mem    string
 	model  string
+	chrome string
 	fish   int
 	// user is the uid:gid of the user who ran bench-gpu through sudo, whom
 	// Chrome runs as.
@@ -193,8 +194,9 @@ Jobs:`+gpuBenchJobList())
 	submits := fs.Int("submits", 20000, "the submissions that the submit job times in each run")
 	mem := fs.String("mem", gpuBenchMem, "the memory of each guest")
 	model := fs.String("model", filepath.Join(root, "build/llm/Llama-3.2-1B-Instruct-Q4_K_M.gguf"), "the model that the llm job runs, which scripts/llama-build.sh downloads")
+	chrome := fs.String("chrome", filepath.Join(root, "build/chrome/chrome-linux64/chrome"), "the Chrome that the webgl job runs, which scripts/webgl-fetch.sh downloads")
 	fish := fs.Int("fish", 5000, "the fish in the aquarium of the webgl job")
-	jobs := fs.String("jobs", "", "run only the jobs whose names contain this string")
+	jobs := fs.String("jobs", "", "run only the jobs whose names contain one of these comma-separated strings")
 	opts := bench.AddFlags(fs, 5, 1, false)
 	fs.Parse(args)
 	targets := fs.Args()
@@ -219,8 +221,11 @@ Jobs:`+gpuBenchJobList())
 	s := &gpuBenchSuite{dpm: *dpm, size: *size, submits: *submits, mem: *mem, fish: *fish, opts: opts,
 		builds: map[string]string{"invirtio": *guest, "hardened": *hardened}}
 	for _, j := range gpuBenchJobs {
-		if strings.Contains(j.Name, *jobs) {
-			s.jobs = append(s.jobs, j)
+		for _, want := range strings.Split(*jobs, ",") {
+			if strings.Contains(j.Name, want) {
+				s.jobs = append(s.jobs, j)
+				break
+			}
 		}
 	}
 	var err error
@@ -236,6 +241,9 @@ Jobs:`+gpuBenchJobList())
 		return err
 	}
 	if s.model, err = filepath.Abs(*model); err != nil {
+		return err
+	}
+	if s.chrome, err = filepath.Abs(*chrome); err != nil {
 		return err
 	}
 	if s.out, err = filepath.Abs(*out); err != nil {
@@ -372,7 +380,7 @@ func (s *gpuBenchSuite) check(targets []string) error {
 				}
 			}
 		case "webgl":
-			for _, f := range []string{chromeBinary(), aquariumPage()} {
+			for _, f := range []string{s.chrome, aquariumPage()} {
 				if !harness.Exists(f) {
 					return fmt.Errorf("%s does not exist, run scripts/webgl-fetch.sh", f)
 				}
@@ -433,7 +441,7 @@ func (s *gpuBenchSuite) env(targets []string) map[string]string {
 			env["llama_commit"] = strings.TrimSpace(harness.Run("git", "-C", filepath.Join(root, "build/llama-src"), "describe", "--tags").Stdout)
 		case "webgl":
 			env["fish"] = strconv.Itoa(s.fish)
-			env["chrome"] = strings.TrimSpace(harness.Run(chromeBinary(), "--version").Stdout)
+			env["chrome"] = strings.TrimSpace(harness.Run(s.chrome, "--version").Stdout)
 			env["aquarium_commit"] = strings.TrimSpace(harness.Run("git", "-C", filepath.Join(root, "build/webgl-samples"), "rev-parse", "HEAD").Stdout)
 		}
 	}
@@ -1078,12 +1086,6 @@ func llamaSimple() string {
 	return filepath.Join(harness.RepoRoot(), "build/llama-build/bin/llama-simple")
 }
 
-// chromeBinary returns the path of Chrome, which scripts/webgl-fetch.sh
-// downloads.
-func chromeBinary() string {
-	return filepath.Join(harness.RepoRoot(), "build/chrome/chrome-linux64/chrome")
-}
-
 // aquariumPage returns the path of the WebGL Aquarium, which
 // scripts/webgl-fetch.sh downloads.
 func aquariumPage() string {
@@ -1238,7 +1240,7 @@ func gpuBenchWebGL(s *gpuBenchSuite, t *gpuBenchTarget, log string) (map[string]
 	// The limit leaves a minute to load the aquarium before its warmup.
 	limit := time.Duration(webglWarmup+webglSeconds+60) * time.Second
 	line, err := s.runProgramUntil(t, log, limit, []string{"GPU_USER=" + s.user, "HOME=" + dir}, webglLineRE,
-		chromeBinary(), "--headless=new", "--enable-gpu", "--ignore-gpu-blocklist", "--use-angle=gl-egl",
+		s.chrome, "--headless=new", "--enable-gpu", "--ignore-gpu-blocklist", "--use-angle=gl-egl",
 		"--allow-file-access-from-files", "--disable-gpu-vsync", "--disable-frame-rate-limit",
 		"--window-size="+strings.Replace(s.size, "x", ",", 1), "--user-data-dir="+dir, "--no-first-run",
 		"--enable-logging=stderr", "--v=0", page)
