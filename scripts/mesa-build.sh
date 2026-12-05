@@ -3,7 +3,8 @@
 # with the amdgpu virtio backend, and the libdrm that they need, into a
 # prefix of their own. The system's Mesa stays as it is, and programs pick
 # this one with scripts/mesa-env.sh. The libdrm is patched to accept the
-# vDPA device that is the parent of virtio_gpu's DRM device.
+# vDPA device that is the parent of virtio_gpu's DRM device, and Mesa to
+# treat a submission that failed in the device as a lost context.
 #
 # usage: mesa-build.sh [<prefix>]
 #
@@ -67,7 +68,7 @@ fi
 fetch https://gitlab.freedesktop.org/mesa/drm.git "$LIBDRM_TAG" \
     "$ROOT/build/libdrm-src" "$ROOT"/patches/libdrm/*.patch
 fetch https://gitlab.freedesktop.org/mesa/mesa.git "$MESA_TAG" \
-    "$ROOT/build/mesa-src"
+    "$ROOT/build/mesa-src" "$ROOT"/patches/mesa/*.patch
 
 meson setup --reconfigure "$LIBDRM_BUILD" "$ROOT/build/libdrm-src" \
     --prefix="$PREFIX" --libdir=lib --buildtype=release \
