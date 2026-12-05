@@ -27,6 +27,12 @@ type Launch struct {
 	Devices []string
 	// Args are added to the guest's command line.
 	Args []string
+	// Cgroup is an existing cgroup that the guest runs in, or "".
+	Cgroup string
+	// IRQCPUs are the host CPUs of the devices' host interrupts, or "".
+	IRQCPUs string
+	// Memlock is the guest's RLIMIT_MEMLOCK in MiB, or 0 for 1024.
+	Memlock int64
 }
 
 // MakeLogDir makes a directory on a tmpfs for in-flight logs.
@@ -37,13 +43,23 @@ func MakeLogDir(name string) (string, error) {
 // LaunchGuest starts the guest under the launcher, with its console in the
 // log file at path.
 func LaunchGuest(path string, l Launch) (*Guest, error) {
+	memlock := l.Memlock
+	if memlock == 0 {
+		memlock = 1024
+	}
 	argv := []string{
 		filepath.Join(RepoRoot(), "build/invirtio-launch"), "-u", "nobody", "-t", "20",
-		"-l", "1024", "-i", filepath.Join(l.Build, "initramfs/initramfs.cpio"),
+		"-l", strconv.FormatInt(memlock, 10), "-i", filepath.Join(l.Build, "initramfs/initramfs.cpio"),
 		"-e", fmt.Sprintf("%s,%s,log=%s", l.Type, l.Name, filepath.Join(l.LogDir, "inflight")),
 	}
 	if len(l.Devices) > 0 {
 		argv = append(argv, "-b")
+	}
+	if l.Cgroup != "" {
+		argv = append(argv, "-g", l.Cgroup)
+	}
+	if l.IRQCPUs != "" {
+		argv = append(argv, "-a", l.IRQCPUs)
 	}
 	for _, d := range l.Devices {
 		argv = append(argv, "-d", d)

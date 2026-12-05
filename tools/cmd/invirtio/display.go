@@ -59,7 +59,7 @@ func displayOn(name string, dev *record.Device, dm string) error {
 	if err := command.Run("systemctl", "stop", dm); err != nil {
 		return err
 	}
-	if bind := fbconBind(); bind != "" {
+	if bind := sysfs.FramebufferConsole(); bind != "" {
 		sysfs.Write(bind, "0\n")
 	}
 	logf("starting the guest of %s", name)
@@ -111,7 +111,7 @@ func displayBack(name string, dev *record.Device, dm string, cause error) error 
 	}
 	keep(removeDisplayFiles(name, dm))
 	keep(returnToHost(dev.Address))
-	if bind := fbconBind(); bind != "" {
+	if bind := sysfs.FramebufferConsole(); bind != "" {
 		keep(sysfs.Write(bind, "1\n"))
 	}
 	logf("starting %s on the host's driver", dm)
@@ -209,18 +209,6 @@ func displayManager() (string, error) {
 		return "", errors.New("the host has no display manager behind display-manager.service")
 	}
 	return id, nil
-}
-
-// fbconBind returns the bind file of the framebuffer console, or "".
-func fbconBind() string {
-	dirs, _ := filepath.Glob("/sys/class/vtconsole/vtcon*")
-	for _, d := range dirs {
-		if name, err := os.ReadFile(filepath.Join(d, "name")); err == nil &&
-			strings.Contains(string(name), "frame buffer") {
-			return filepath.Join(d, "bind")
-		}
-	}
-	return ""
 }
 
 // checkMesa checks that a prefix holds the Mesa that scripts/mesa-build.sh

@@ -1,6 +1,6 @@
 OUT ?= ../build
 CFLAGS ?= -O2 -Wall -Wextra
-PROGS = $(OUT)/vk-dmabuf-share $(OUT)/vk-evict $(OUT)/vk-pressure $(OUT)/vk-bandwidth $(OUT)/vk-blobs $(OUT)/kms-flip $(OUT)/kms-dumb
+PROGS = $(OUT)/vk-dmabuf-share $(OUT)/vk-evict $(OUT)/vk-pressure $(OUT)/vk-bandwidth $(OUT)/vk-blobs $(OUT)/vk-submit $(OUT)/kms-flip $(OUT)/kms-dumb
 
 all: $(PROGS)
 

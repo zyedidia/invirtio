@@ -106,3 +106,16 @@ func TestDMARates(t *testing.T) {
 		t.Error("DMARates without a first reading")
 	}
 }
+
+func TestWatts(t *testing.T) {
+	if w, ok := Watts(1000000, 21000000, 0, 2*time.Second); !ok || !near(w, 10) {
+		t.Errorf("Watts = %v, %v", w, ok)
+	}
+	// The counter wrapped at 100 J.
+	if w, ok := Watts(99000000, 1000000, 100000000, time.Second); !ok || !near(w, 2) {
+		t.Errorf("Watts across a wrap = %v, %v", w, ok)
+	}
+	if _, ok := Watts(5, 1, 0, time.Second); ok {
+		t.Error("Watts across a wrap without a limit")
+	}
+}

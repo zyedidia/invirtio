@@ -452,13 +452,16 @@ func (s *gpuSuite) attach() string {
 	return node
 }
 
-// drmHolders returns the processes that hold one of the device's DRM nodes
-// open, found by the nodes' device numbers.
-func drmHolders() []string {
+// gpuDRMDir is the sysfs directory of the DRM nodes of the test's device.
+var gpuDRMDir = filepath.Join("/sys/bus/vdpa/devices", gpuName, "drm")
+
+// drmHolders returns the processes that hold one of the DRM nodes in a
+// device's sysfs drm directory open, found by the nodes' device numbers.
+func drmHolders(dir string) []string {
 	nodes := map[uint64]bool{}
-	for _, n := range harness.Glob(filepath.Join("/sys/bus/vdpa/devices", gpuName, "drm/*")) {
+	for _, n := range harness.Glob(filepath.Join(dir, "*")) {
 		var major, minor uint32
-		dev := harness.Read(filepath.Join("/sys/bus/vdpa/devices", gpuName, "drm", n, "dev"))
+		dev := harness.Read(filepath.Join(dir, n, "dev"))
 		if _, err := fmt.Sscanf(dev, "%d:%d", &major, &minor); err == nil {
 			nodes[unix.Mkdev(major, minor)] = true
 		}
@@ -487,7 +490,7 @@ func drmHolders() []string {
 func (s *gpuSuite) released() bool {
 	var pids []string
 	ok := harness.Wait(func() bool {
-		pids = drmHolders()
+		pids = drmHolders(gpuDRMDir)
 		return len(pids) == 0
 	}, 30*time.Second, 200*time.Millisecond)
 	if !ok {
@@ -928,37 +931,41 @@ func gpuTestMap(s *gpuSuite) {
 	s.Check(err == nil, "vdpa dev del removes the device of the dead guest%s", errSuffix(err))
 }
 
-// mesaEnv returns an environment that uses the suite's Mesa prefix.
-func (s *gpuSuite) mesaEnv() []string {
-	return mesaEnviron(s.mesa)
-}
-
 // mesaIsolation is a shell script, for unshare --mount, that replaces
 // /dev/dri with a directory of the nodes in GPU_NODES, each given as
-// name=major:minor, and then runs its arguments.
+// name=major:minor, and then runs its arguments. With GPU_USER, given as
+// uid:gid, the nodes belong to that user, and the arguments run as that
+// user without supplementary groups.
 const mesaIsolation = `mount -t tmpfs -o mode=0755 none /dev/dri || exit 125
 for e in $GPU_NODES; do
 	n=${e%%=*} d=${e#*=}
 	mknod -m 0600 "/dev/dri/$n" c "${d%:*}" "${d#*:}" || exit 125
+	[ -z "$GPU_USER" ] || chown "$GPU_USER" "/dev/dri/$n" || exit 125
 done
+[ -z "$GPU_USER" ] || exec setpriv --reuid="${GPU_USER%:*}" --regid="${GPU_USER#*:}" --clear-groups -- "$@"
 exec "$@"`
 
-// mesaCommand returns a command that runs a program with the Mesa prefix in
-// a mount namespace whose /dev/dri holds only the device's DRM nodes. RADV
-// and EGL would otherwise pick a GPU that the host drives itself, if the
-// host has one. The program replaces the shell, so it keeps the command's
-// process and exit status.
+// mesaCommand returns a command that runs a program with the Mesa prefix
+// and only the test device's DRM nodes, as isolatedMesaCommand does.
 func (s *gpuSuite) mesaCommand(ctx context.Context, name string, args ...string) *exec.Cmd {
+	return isolatedMesaCommand(ctx, s.mesa, gpuDRMDir, name, args...)
+}
+
+// isolatedMesaCommand returns a command that runs a program with a Mesa
+// prefix in a mount namespace whose /dev/dri holds only the DRM nodes in a
+// device's sysfs drm directory. RADV and EGL would otherwise pick another
+// GPU, if the host has one. The program replaces the shell, so it keeps the
+// command's process and exit status.
+func isolatedMesaCommand(ctx context.Context, prefix, dir, name string, args ...string) *exec.Cmd {
 	argv := append([]string{"--mount", "sh", "-c", mesaIsolation, "sh", name}, args...)
 	cmd := exec.CommandContext(ctx, "unshare", argv...)
-	cmd.Env = append(s.mesaEnv(), "GPU_NODES="+gpuNodes())
+	cmd.Env = append(mesaEnviron(prefix), "GPU_NODES="+gpuNodes(dir))
 	return cmd
 }
 
-// gpuNodes returns the DRM nodes that virtio_gpu registered for the device,
-// as name=major:minor separated by spaces.
-func gpuNodes() string {
-	dir := filepath.Join("/sys/bus/vdpa/devices", gpuName, "drm")
+// gpuNodes returns the DRM nodes in a device's sysfs drm directory, as
+// name=major:minor separated by spaces.
+func gpuNodes(dir string) string {
 	var nodes []string
 	for _, pattern := range []string{"card*", "renderD*"} {
 		for _, n := range harness.Glob(filepath.Join(dir, pattern)) {

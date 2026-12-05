@@ -146,7 +146,7 @@ Jobs:`+netBenchJobList())
 	mtu := fs.Int("mtu", 1500, "the MTU of both ports")
 	perfJob := fs.String("perf", "", "profile the device CPU with perf during the jobs whose names contain this string")
 	jobs := fs.String("jobs", "", "run only the jobs whose names contain this string")
-	opts := bench.AddFlags(fs, 5, 1)
+	opts := bench.AddFlags(fs, 5, 1, true)
 	fs.Parse(args)
 	targets := fs.Args()
 	for _, t := range targets {

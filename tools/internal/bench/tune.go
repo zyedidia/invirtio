@@ -28,6 +28,8 @@ type Options struct {
 	Boost     string
 	NoTune    bool
 	noPin     bool
+	// peer is set for benchmarks that have a far end.
+	peer      bool
 	sets      []Set
 	otherCPUs string
 	// stoppedIRQBalance is set when Tune stopped irqbalance.
@@ -35,14 +37,17 @@ type Options struct {
 }
 
 // AddFlags adds the options' flags, with the defaults of a benchmark for
-// the rounds and repetitions.
-func AddFlags(fs *flag.FlagSet, rounds, reps int) *Options {
-	o := &Options{}
+// the rounds and repetitions. A benchmark without a far end has no peer
+// CPUs.
+func AddFlags(fs *flag.FlagSet, rounds, reps int, peer bool) *Options {
+	o := &Options{peer: peer}
 	fs.IntVar(&o.Rounds, "rounds", rounds, "the rounds, each of which brings up every target once, in alternating order")
 	fs.IntVar(&o.Reps, "reps", reps, "the repetitions of each job in each round")
 	fs.StringVar(&o.AppCPUs, "app-cpus", "6-7", "the host CPUs of the benchmark's programs")
 	fs.StringVar(&o.DeviceCPU, "device-cpu", "4", "the host CPU of the device's interrupts and of the guest")
-	fs.StringVar(&o.PeerCPUs, "peer-cpus", "8-9", "the host CPUs of the far end's servers, and of its interrupts where the benchmark has them")
+	if peer {
+		fs.StringVar(&o.PeerCPUs, "peer-cpus", "8-9", "the host CPUs of the far end's servers, and of its interrupts where the benchmark has them")
+	}
 	fs.BoolVar(&o.noPin, "no-pin", false, "leave programs, interrupts and the guest unpinned")
 	fs.StringVar(&o.Boost, "boost", "off", "the CPU boost during the run: on, off, or keep")
 	fs.BoolVar(&o.NoTune, "no-tune", false, "leave the CPU governor, boost and irqbalance as they are")
@@ -79,7 +84,11 @@ func (o *Options) Check() error {
 		return sib[0]
 	}
 	used := map[int]string{}
-	for _, s := range []struct{ name, list string }{{"app", o.AppCPUs}, {"device", o.DeviceCPU}, {"peer", o.PeerCPUs}} {
+	sets := []struct{ name, list string }{{"app", o.AppCPUs}, {"device", o.DeviceCPU}}
+	if o.peer {
+		sets = append(sets, struct{ name, list string }{"peer", o.PeerCPUs})
+	}
+	for _, s := range sets {
 		cpus, err := cpuList(s.list)
 		if err != nil {
 			return fmt.Errorf("the %s CPUs: %v", s.name, err)
@@ -120,7 +129,10 @@ func (o *Options) Sets() []Set { return o.sets }
 
 // Describe returns the options for the results' description of the host.
 func (o *Options) Describe() map[string]string {
-	pin := "app " + o.AppCPUs + ", device " + o.DeviceCPU + ", peer " + o.PeerCPUs
+	pin := "app " + o.AppCPUs + ", device " + o.DeviceCPU
+	if o.peer {
+		pin += ", peer " + o.PeerCPUs
+	}
 	if o.noPin {
 		pin = "none"
 	}

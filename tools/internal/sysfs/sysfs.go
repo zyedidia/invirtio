@@ -4,6 +4,7 @@ package sysfs
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -28,4 +29,17 @@ func Write(p, value string) error {
 		err = cerr
 	}
 	return err
+}
+
+// FramebufferConsole returns the bind file of the framebuffer console, or
+// "".
+func FramebufferConsole() string {
+	dirs, _ := filepath.Glob("/sys/class/vtconsole/vtcon*")
+	for _, d := range dirs {
+		if name, err := os.ReadFile(filepath.Join(d, "name")); err == nil &&
+			strings.Contains(string(name), "frame buffer") {
+			return filepath.Join(d, "bind")
+		}
+	}
+	return ""
 }

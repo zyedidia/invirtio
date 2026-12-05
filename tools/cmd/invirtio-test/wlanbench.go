@@ -131,7 +131,7 @@ Jobs:`+wlanBenchJobList())
 	noServer := fs.Bool("no-server", false, "use an iperf3 server that already runs")
 	seconds := fs.Int("time", 10, "the seconds that each iperf3 run measures")
 	omit := fs.Int("omit", 2, "the seconds at the start of each iperf3 run that it leaves out")
-	opts := bench.AddFlags(fs, 5, 2)
+	opts := bench.AddFlags(fs, 5, 2, true)
 	fs.Parse(args)
 	if fs.NArg() > 1 || (fs.NArg() == 1 && !slices.Contains(wlanBenchTargets, fs.Arg(0))) {
 		fs.Usage()

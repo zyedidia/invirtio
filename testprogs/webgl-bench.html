@@ -1,0 +1,72 @@
+<!doctype html>
+<!--
+Measure the frame rate of the WebGL Aquarium in a full-window frame. The query
+gives the aquarium's URL as page, and the seconds of warmup and of measurement.
+Once every scene of the aquarium has loaded, the page turns on its normal maps
+and reflections, which it would otherwise turn on only above 40 frames per
+second, and counts the frames that the aquarium requests after the warmup. It
+logs one line that starts with "webgl-bench: " to the console, with the frame
+rate and the WebGL renderer, or with the error that ended the measurement.
+-->
+<meta charset="utf-8">
+<title>webgl-bench</title>
+<style>
+html, body { margin: 0; height: 100%; overflow: hidden }
+iframe { border: 0; width: 100%; height: 100% }
+</style>
+<iframe id="page"></iframe>
+<script>
+const q = new URLSearchParams(location.search);
+const warmup = Number(q.get('warmup')) * 1000;
+const seconds = Number(q.get('seconds')) * 1000;
+const page = document.getElementById('page');
+let lost = false;
+
+function renderer() {
+  const gl = document.createElement('canvas').getContext('webgl2');
+  const ext = gl && gl.getExtension('WEBGL_debug_renderer_info');
+  return ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : 'none';
+}
+
+function fail(why) {
+  console.log('webgl-bench: error: ' + why);
+}
+
+page.onload = () => {
+  const w = page.contentWindow;
+  w.document.getElementById('canvas').addEventListener('webglcontextlost', () => { lost = true; });
+  let frames = 0;
+  const raf = w.requestAnimationFrame.bind(w);
+  w.requestAnimationFrame = cb => raf(t => { frames++; cb(t); });
+  const ready = setInterval(() => {
+    const o = w.g && w.g.options;
+    const scenes = Object.values(w.g_scenes || {});
+    if (scenes.some(s => s.bad || s.missing)) {
+      clearInterval(ready);
+      fail('a scene failed to load');
+      return;
+    }
+    if (!o || !o.normalMaps.toggle || frames == 0 || scenes.length == 0 || !scenes.every(s => s.loaded))
+      return;
+    clearInterval(ready);
+    for (const name of ['normalMaps', 'reflection'])
+      if (!o[name].enabled)
+        o[name].toggle();
+    setTimeout(() => {
+      const n0 = frames, t0 = performance.now();
+      setTimeout(() => {
+        const n = frames - n0, t = (performance.now() - t0) / 1000;
+        const canvas = w.document.getElementById('canvas');
+        if (lost) {
+          fail('the WebGL context was lost');
+          return;
+        }
+        console.log(`webgl-bench: ${n} frames in ${t.toFixed(3)} s, ` +
+          `${(n / t).toFixed(2)} fps, ${canvas.width}x${canvas.height}, ` +
+          `renderer [${renderer()}]`);
+      }, seconds);
+    }, warmup);
+  }, 100);
+};
+page.src = q.get('page');
+</script>
