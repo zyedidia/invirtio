@@ -22,6 +22,13 @@ firmware.
 The host runs the kernel from `linux-host`, built and installed as
 described in `linux-host/README.md`.
 
+A guest asks the host for huge pages of its memory, which let the IOMMU
+and a GPU's page tables map it in large pages. The host grants them when
+its policy for shared memory is `advise`, which
+`transparent_hugepage_shmem=advise` on its kernel command line sets.
+Without them, a GPU guest serves workloads that stream through large
+buffers, such as LLM inference, at a fraction of native speed.
+
 ## Building
 
 ```
