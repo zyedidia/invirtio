@@ -76,7 +76,7 @@ func (d *Device) StorageMode() string {
 var defaultMemory = map[string]string{
 	"wlan":  "256M",
 	"net":   "256M",
-	"gpu":   "2G",
+	"gpu":   "4G",
 	"input": "128M",
 }
 

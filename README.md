@@ -79,14 +79,14 @@ guests, `invirtio status` shows:
 ```
 gpu-01-00-0 (gpu, 0000:01:00.0)
   service:         active
-  guest:           mem=2G
+  guest:           mem=4G
   backend options: display
   guest arguments: drm_kms_helper.fbdev_emulation=0
   host driver:     vfio-pci
   guest driver:    amdgpu
   VDUSE device:    created, on the vDPA bus
   host interface:  none
-  memory:          133M, peak 162M, limit 2.50G
+  memory:          133M, peak 162M, limit 4.50G
 
 net-05-00-0 (net, 0000:05:00.0)
   service:         active

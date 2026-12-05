@@ -130,8 +130,8 @@ func TestGuestArgsGPU(t *testing.T) {
 	got := strings.Join(guestArgs("gpu-01-00-0", dev, ""), " ")
 	want := "-u invirtio -b -d 0000:01:00.0,rom=/run/invirtio/gpu-01-00-0.rom,wc_bars=0x1 " +
 		"-i /usr/lib/invirtio/initramfs-gpu.cpio -s /run/invirtio/gpu-01-00-0.mconsole -t 30 " +
-		"-e gpu,gpu-01-00-0,log=/run/invirtio/gpu-01-00-0/inflight -l 2304 " +
-		"/usr/lib/invirtio/linux-gpu mem=2G vduse_guest.device=gpu,gpu-01-00-0,display " +
+		"-e gpu,gpu-01-00-0,log=/run/invirtio/gpu-01-00-0/inflight -l 4352 " +
+		"/usr/lib/invirtio/linux-gpu mem=4G vduse_guest.device=gpu,gpu-01-00-0,display " +
 		"drm_kms_helper.fbdev_emulation=0"
 	if got != want {
 		t.Errorf("guestArgs =\n%s\nwant\n%s", got, want)
