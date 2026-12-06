@@ -41,8 +41,8 @@ scripts/invirtio-build-guest.sh
 The last step builds one UML guest with every supported driver, in
 `linux-uml/build-invirtio`, and its initramfs. With `-H`, it builds the
 guest with Clang and hardening against bugs in the drivers instead: shadow
-stacks, kCFI, and memory protection keys that keep the VirtIO transport's
-state out of the drivers' reach (`docs/MPK.md`). That guest goes to
+stacks, kCFI, and kernel memory that is never both writable and executable
+(section E of `docs/UML_FEATURES.md`). That guest goes to
 `linux-uml/build-invirtio-hardened`.
 
 ## Installing

@@ -37,8 +37,7 @@
 # usage: invirtio-build-guest.sh [-H] [-t <target>] [<build dir>]
 #
 # With -H, the guest is built with Clang and the hardening of
-# configs/hardening.config: shadow stacks (CET), kCFI and memory protection
-# keys (MPK).
+# configs/hardening.config: shadow stacks (CET), kCFI and W^X kernel memory.
 #
 # The default target is invirtio, and the default build directory is
 # linux-uml/build-<target>, or linux-uml/build-<target>-hardened with -H.

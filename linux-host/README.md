@@ -7,7 +7,10 @@ It also adds the `virtio_wlan` host driver. VDUSE also allows ephemeral
 virtio-input, virtio-blk and virtio-fs devices, which it removes when the
 process that serves them releases the device's file, or with their creator's
 control file if they were never opened, and `virtio_input`, `virtio_blk` and
-`virtiofs` are hardened against a malicious device.
+`virtiofs` are hardened against a malicious device. The virtio core marks a
+queue of a vDPA device broken when the device reports a used length larger
+than the writable part of the buffer. The core is built into the kernel, so
+a change to it needs a new kernel.
 
 The kernel is built in `build/` from the Debian kernel's configuration, with
 `vdpa`, `vduse`, `virtio_vdpa`, `virtio_wlan`, `virtio_input` and `virtiofs`
